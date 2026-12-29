@@ -129,10 +129,42 @@ fn main() -> Res<()> {
         format!("{signing_input}.{}", B64.encode(sig.to_bytes()))
     };
 
+    let raw = |header: &[u8], payload: &[u8]| {
+        let signed = format!("{}.{}", B64.encode(header), B64.encode(payload));
+        let sig = key1.sk.sign(signed.as_bytes());
+        format!("{signed}.{}", B64.encode(sig.to_bytes()))
+    };
+    let header = serde_json::to_vec(&json!({"alg":"RS256","kid":"test-1","typ":"at+jwt"}))?;
+    let payload = serde_json::to_vec(&claims)?;
+    let crit = serde_json::to_vec(
+        &json!({"alg":"RS256","kid":"test-1","typ":"at+jwt","crit":["x"],"x":1}),
+    )?;
+    let utf16: Vec<u8> = String::from_utf8(payload.clone())?
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let refused = [
+        ("crit_header", raw(&crit, &payload)),
+        (
+            "number_without_a_value",
+            raw(&header, br#"{"sub":"usr_01","exp":1e999}"#),
+        ),
+        (
+            "infinity",
+            raw(&header, br#"{"sub":"usr_01","exp":Infinity}"#),
+        ),
+        ("payload_in_utf16", raw(&header, &utf16)),
+        ("payload_is_a_list", raw(&header, b"[1]")),
+        ("header_is_a_list", raw(b"[1]", &payload)),
+        ("padded_signature", format!("{ok_token}==")),
+        ("four_segments", format!("{ok_token}.x")),
+        ("line_break_at_the_end", format!("{ok_token}\n")),
+    ];
+
     let malformed_token = "not.a.valid.jwt.at.all".to_string();
     let malformed_two_segments = "onlyone.segment".to_string();
 
-    let fixture = json!({
+    let mut fixture = json!({
         "jwks": { "keys": [key1.jwk(), key2.jwk()] },
         "cases": [
             { "name": "valid_rs256_signature", "token": ok_token, "outcome": "ok", "claims": claims },
@@ -144,6 +176,13 @@ fn main() -> Res<()> {
             { "name": "segments_not_base64_json", "token": malformed_token, "outcome": "malformed" }
         ]
     });
+
+    if let Some(cases) = fixture["cases"].as_array_mut() {
+        cases
+            .extend(refused.map(
+                |(name, token)| json!({"name": name, "token": token, "outcome": "malformed"}),
+            ));
+    }
 
     let out_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("contract/auth/core/testcases/jwt-verify.json");

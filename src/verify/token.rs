@@ -1,16 +1,17 @@
 //! Verifying a centarisone access token. Contract: `contract/auth/verify/access-token.md`.
 
+use serde_json::Value;
 use thiserror::Error;
 
-use super::claims::AccessClaims;
-use crate::core::{
-    CachedJwks, CoreError, HttpFetch, Issuer, JwksFetch, JwtOutcome, now_secs, verify_with_cache,
-};
+use super::claims::{AccessClaims, is_expired, is_not_yet_valid, seconds};
+use crate::core::{CoreError, HttpFetch, Issuer, JwtOutcome, now_secs};
 
 /// RFC 9068: a centarisone access token's JWT header `typ`.
 const ACCESS_TOKEN_TYP: &str = "at+jwt";
 
+/// The first check that an access token did not pass.
 #[derive(Debug, Error, PartialEq, Eq, Clone, Copy)]
+#[non_exhaustive]
 pub enum RejectReason {
     #[error("signature did not verify (unknown kid, unsupported alg, or bad signature)")]
     Signature,
@@ -18,15 +19,16 @@ pub enum RejectReason {
     WrongTyp,
     #[error("iss does not match the configured issuer")]
     WrongIssuer,
-    #[error("exp is in the past")]
+    #[error("exp is not in the future")]
     Expired,
+    #[error("nbf is in the future")]
+    NotYetValid,
     /// `aud` is the token's project number. A correctly-signed token issued for a different
     /// project must not verify here.
     #[error("aud does not match the configured audience (project number)")]
     WrongAudience,
-    /// The signature verified and `typ` was right, but the claims don't deserialize as
-    /// `AccessClaims` at all (missing a required field, wrong type, ...).
-    #[error("claims did not deserialize as AccessClaims")]
+    /// All of the above is right, but another claim is absent, empty or of a wrong type.
+    #[error("a claim is absent or of a wrong type")]
     MalformedClaims,
     /// Only at a sign-in, a refresh or `client_credentials`: the token is for another client.
     #[error("client_id is not ours")]
@@ -36,10 +38,14 @@ pub enum RejectReason {
     WrongSubject,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
+#[non_exhaustive]
 pub enum VerifyError {
+    /// An API answers 401.
     #[error("token rejected: {0}")]
     Rejected(#[from] RejectReason),
+    /// The keys could not be read, or the verifier is set up wrong. It says nothing about the
+    /// token: an API answers 503.
     #[error(transparent)]
     Core(#[from] CoreError),
 }
@@ -52,63 +58,96 @@ pub(crate) fn check_access_token(
     expected_audience: &str,
     now: i64,
 ) -> Result<AccessClaims, RejectReason> {
-    let JwtOutcome::Ok { typ, claims, .. } = outcome else {
+    let JwtOutcome::Ok {
+        typ, mut claims, ..
+    } = outcome
+    else {
         return Err(RejectReason::Signature);
     };
-
     if typ.as_deref() != Some(ACCESS_TOKEN_TYP) {
         return Err(RejectReason::WrongTyp);
     }
-
-    let access_claims: AccessClaims =
-        serde_json::from_value(claims).map_err(|_| RejectReason::MalformedClaims)?;
-
-    if access_claims.iss != configured_issuer {
+    let is = |name: &str, want: &str| claims.get(name).and_then(Value::as_str) == Some(want);
+    if !is("iss", configured_issuer) {
         return Err(RejectReason::WrongIssuer);
     }
-    if access_claims.aud != expected_audience {
+    if !is("aud", expected_audience) {
         return Err(RejectReason::WrongAudience);
     }
-    if access_claims.exp <= now {
+    if is_expired(&claims, now) {
         return Err(RejectReason::Expired);
     }
+    if is_not_yet_valid(&claims, now) {
+        return Err(RejectReason::NotYetValid);
+    }
 
-    Ok(access_claims)
+    // serde takes `null` for an absent claim, and no fraction for a whole number.
+    if ["email", "name", "org_id"]
+        .map(|name| claims.get(name))
+        .contains(&Some(&Value::Null))
+    {
+        return Err(RejectReason::MalformedClaims);
+    }
+    for name in ["exp", "iat"] {
+        let seconds = seconds(&claims, name).ok_or(RejectReason::MalformedClaims)?;
+        claims[name] = seconds.into();
+    }
+    serde_json::from_value::<AccessClaims>(claims)
+        .ok()
+        .filter(|claims| !claims.sub.is_empty() && !claims.client_id.is_empty())
+        .ok_or(RejectReason::MalformedClaims)
 }
 
-/// Verifies centarisone access tokens against a live issuer: discovery runs once at
-/// construction, and the keys are cached for 5 minutes and read again once on an unknown `kid`.
-/// Threads can share one.
+/// Verifies centarisone access tokens. The discovery document is read on the first check and kept
+/// for an hour, the keys for 5 minutes. Threads can share one.
 pub struct Verifier {
-    issuer: String,
+    issuer: Box<dyn CheckSignature>,
     /// Every token's `aud` must equal this exactly.
     audience: String,
-    keys: CachedJwks<JwksFetch>,
+}
+
+trait CheckSignature: Send + Sync {
+    fn check(&self, token: &str) -> Result<(JwtOutcome, String), CoreError>;
+}
+
+impl<Http: Send + Sync> CheckSignature for Issuer<Http> {
+    fn check(&self, token: &str) -> Result<(JwtOutcome, String), CoreError> {
+        Issuer::check(self, token)
+    }
+}
+
+impl std::fmt::Debug for Verifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Verifier")
+            .field("audience", &self.audience)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Verifier {
-    /// `issuer_url` and `audience` (this product's project number) are the only configuration:
-    /// the address of the keys comes from `<issuer_url>/.well-known/openid-configuration`.
+    /// `audience` is this product's project number. No request goes out here, so an API can start
+    /// while CentarisOne is down. [`CoreError::InvalidConfig`] when `issuer_url` is not `https` or
+    /// `audience` is empty.
     pub fn new(
         issuer_url: &str,
         audience: impl Into<String>,
         http: impl HttpFetch + Send + Sync + 'static,
     ) -> Result<Self, VerifyError> {
-        let issuer = Issuer::discover(issuer_url, http)?;
+        let audience = audience.into();
+        if audience.is_empty() {
+            return Err(CoreError::InvalidConfig("the audience is empty").into());
+        }
         Ok(Self {
-            issuer: issuer.discovery.issuer,
-            audience: audience.into(),
-            keys: issuer.keys,
+            issuer: Box::new(Issuer::new(issuer_url, http)?),
+            audience,
         })
     }
 
-    /// [`VerifyError::Rejected`] is about the token. [`VerifyError::Core`] means the keys could
-    /// not be read, and says nothing about the token.
     pub fn verify_access_token(&self, token: &str) -> Result<AccessClaims, VerifyError> {
-        let outcome = verify_with_cache(token, &self.keys)?;
+        let (outcome, iss) = self.issuer.check(token)?;
         Ok(check_access_token(
             outcome,
-            &self.issuer,
+            &iss,
             &self.audience,
             now_secs(),
         )?)
@@ -159,6 +198,8 @@ mod tests {
             "wrong_typ" => RejectReason::WrongTyp,
             "wrong_issuer" => RejectReason::WrongIssuer,
             "expired" => RejectReason::Expired,
+            "not_yet_valid" => RejectReason::NotYetValid,
+            "malformed_claims" => RejectReason::MalformedClaims,
             "wrong_audience" => RejectReason::WrongAudience,
             other => panic!("unknown reason {other:?} in fixture"),
         }
@@ -193,5 +234,43 @@ mod tests {
                 other => panic!("unknown expected outcome {other:?} in case {:?}", case.name),
             }
         }
+    }
+
+    fn check(change: Value) -> Result<AccessClaims, RejectReason> {
+        let mut claims = serde_json::json!({
+            "iss": "i", "sub": "s", "aud": "a", "exp": 11, "iat": 1, "jti": "SENTINEL",
+            "client_id": "c", "scope": "", "sid": "SENTINEL", "email": "SENTINEL",
+        });
+        for (name, value) in change.as_object().unwrap() {
+            claims[name] = value.clone();
+        }
+        let outcome = JwtOutcome::Ok {
+            kid: "k".into(),
+            typ: Some("at+jwt".into()),
+            claims,
+        };
+        check_access_token(outcome, "i", "a", 10)
+    }
+
+    #[test]
+    fn a_time_may_have_a_fraction_and_null_is_a_wrong_type() {
+        use serde_json::json;
+        assert_eq!(check(json!({"exp": 10.5, "iat": 1.5})).unwrap().iat, 1);
+        let refused = [
+            (json!({"exp": null}), RejectReason::Expired),
+            (json!({"nbf": 10.5}), RejectReason::NotYetValid),
+            (json!({"nbf": null}), RejectReason::NotYetValid),
+            (json!({"email": null}), RejectReason::MalformedClaims),
+            (json!({"roles": null}), RejectReason::MalformedClaims),
+        ];
+        for (change, want) in refused {
+            assert_eq!(check(change.clone()).unwrap_err(), want, "{change}");
+        }
+    }
+
+    #[test]
+    fn debug_output_shows_no_email_session_or_token_id() {
+        let claims = check(serde_json::json!({})).unwrap();
+        assert!(!format!("{claims:?}").contains("SENTINEL"));
     }
 }

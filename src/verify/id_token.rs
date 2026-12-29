@@ -4,16 +4,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use super::claims::{is_expired, is_not_yet_valid, seconds};
 use crate::core::{JwtOutcome, ct_str_eq};
 
 /// The claims of an ID token that passed every check.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct IdClaims {
     pub iss: String,
     pub sub: String,
     pub aud: String,
     pub exp: i64,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iat: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,6 +32,17 @@ pub struct IdClaims {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
+    /// The organizations the person can choose from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizations: Option<Vec<Organization>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Organization {
+    pub organization_number: String,
+    pub slug: String,
+    pub name: String,
 }
 
 impl std::fmt::Debug for IdClaims {
@@ -44,6 +59,7 @@ impl std::fmt::Debug for IdClaims {
 
 /// The first check that an ID token did not pass.
 #[derive(Debug, Error, PartialEq, Eq, Clone, Copy)]
+#[non_exhaustive]
 pub enum IdTokenReason {
     #[error("the signature did not verify with a key of the issuer")]
     Signature,
@@ -55,6 +71,8 @@ pub enum IdTokenReason {
     WrongAudience,
     #[error("exp is not in the future")]
     Expired,
+    #[error("nbf is in the future")]
+    NotYetValid,
     #[error("nonce is not that of this attempt")]
     WrongNonce,
     #[error("sub is absent or empty")]
@@ -76,10 +94,6 @@ pub(crate) fn check_id_token(
     }
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
     let owned = |name: &str| text(name).map(str::to_string);
-    let number = |name: &str| {
-        let value = claims.get(name)?;
-        value.as_i64().or_else(|| value.as_f64().map(|n| n as i64))
-    };
 
     let iss = owned("iss")
         .filter(|iss| iss == issuer)
@@ -87,9 +101,12 @@ pub(crate) fn check_id_token(
     let aud = owned("aud")
         .filter(|aud| aud == client_id)
         .ok_or(IdTokenReason::WrongAudience)?;
-    let exp = number("exp")
-        .filter(|exp| *exp > now)
+    let exp = seconds(&claims, "exp")
+        .filter(|_| !is_expired(&claims, now))
         .ok_or(IdTokenReason::Expired)?;
+    if is_not_yet_valid(&claims, now) {
+        return Err(IdTokenReason::NotYetValid);
+    }
     let nonce = owned("nonce")
         .filter(|got| !got.is_empty() && ct_str_eq(got, nonce))
         .ok_or(IdTokenReason::WrongNonce)?;
@@ -97,19 +114,30 @@ pub(crate) fn check_id_token(
         .filter(|sub| !sub.is_empty())
         .ok_or(IdTokenReason::NoSubject)?;
 
+    // serde reads a struct from a JSON list too.
+    let organizations = claims
+        .get("organizations")
+        .filter(|list| {
+            let list = list.as_array();
+            list.is_some_and(|list| list.iter().all(Value::is_object))
+        })
+        .and_then(|list| serde_json::from_value(list.clone()).ok());
+
     Ok(IdClaims {
         iss,
         sub,
         aud,
         exp,
         nonce,
-        iat: number("iat"),
-        auth_time: number("auth_time"),
+        nbf: seconds(&claims, "nbf"),
+        iat: seconds(&claims, "iat"),
+        auth_time: seconds(&claims, "auth_time"),
         sid: owned("sid"),
         email: owned("email"),
         email_verified: claims.get("email_verified").and_then(Value::as_bool),
         name: owned("name"),
         org_id: owned("org_id"),
+        organizations,
     })
 }
 
@@ -147,6 +175,7 @@ mod tests {
             IdTokenReason::WrongIssuer => "wrong_issuer",
             IdTokenReason::WrongAudience => "wrong_audience",
             IdTokenReason::Expired => "expired",
+            IdTokenReason::NotYetValid => "not_yet_valid",
             IdTokenReason::WrongNonce => "wrong_nonce",
             IdTokenReason::NoSubject => "no_subject",
         }

@@ -112,22 +112,21 @@ impl FakeIssuer {
     }
 
     pub fn config(&self) -> WebConfig {
-        WebConfig {
-            issuer: self.0.url.clone(),
-            client_id: CLIENT.into(),
-            client_secret: SECRET.into(),
-            redirect_uri: WEB_REDIRECT.into(),
-            project_number: PROJECT.into(),
-        }
+        WebConfig::new(&self.0.url, CLIENT, SECRET, WEB_REDIRECT, PROJECT)
     }
 
     pub fn web_client(&self) -> WebClient<UreqFetch> {
-        WebClient::new(self.config(), UreqFetch).expect("discovery")
+        WebClient::new(self.config(), UreqFetch::default()).expect("a good configuration")
     }
 
     /// From now on, `path` answers this.
     pub fn reply(&self, path: &str, reply: Reply) {
         self.0.replies.lock().unwrap().insert(path.into(), reply);
+    }
+
+    /// Ends `reply`.
+    pub fn answer_again(&self, path: &str) {
+        self.0.replies.lock().unwrap().remove(path);
     }
 
     pub fn change_id_claims(&self, change: Change) {

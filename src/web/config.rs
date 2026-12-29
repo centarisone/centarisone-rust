@@ -1,8 +1,9 @@
 use super::WebError;
-use crate::core::is_https_or_local;
+use crate::core::{https_or_local, issuer_base};
 
 /// What [`super::WebClient::new`] needs. Read the secret from the environment or a secret store.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct WebConfig {
     pub issuer: String,
     pub client_id: String,
@@ -26,6 +27,23 @@ impl std::fmt::Debug for WebConfig {
 }
 
 impl WebConfig {
+    /// The fields in their order. [`WebClient::new`](super::WebClient::new) checks them.
+    pub fn new(
+        issuer: impl Into<String>,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        redirect_uri: impl Into<String>,
+        project_number: impl Into<String>,
+    ) -> Self {
+        Self {
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            redirect_uri: redirect_uri.into(),
+            project_number: project_number.into(),
+        }
+    }
+
     pub(super) fn check(&self) -> Result<(), WebError> {
         let refuse = |why| Err(WebError::InvalidConfig(why));
         if self.client_id.is_empty() {
@@ -37,9 +55,7 @@ impl WebConfig {
         if !is_number(&self.project_number) {
             return refuse("project_number is not 16 digits");
         }
-        if !is_https_or_local(&self.issuer) {
-            return refuse("issuer is not https");
-        }
+        issuer_base(&self.issuer).map_err(|e| WebError::from_core(e, false))?;
         if !allows_web_redirect(&self.redirect_uri) {
             return refuse("redirect_uri is not an https address without fragment and user name");
         }
@@ -55,7 +71,7 @@ pub(super) fn is_number(s: &str) -> bool {
 /// Whether the web client takes `uri` as its redirect address
 /// (`contract/auth/pkce/testcases/web-redirect-uri.json`).
 pub fn allows_web_redirect(uri: &str) -> bool {
-    is_https_or_local(uri) && !uri.contains('#')
+    https_or_local(uri).is_some() && !uri.contains('#')
 }
 
 #[cfg(test)]

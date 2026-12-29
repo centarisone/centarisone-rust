@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 
 /// The number of cases in each vector file. A contract that brings more changes this table.
 const VECTORS: [(&str, usize); 15] = [
-    ("core/testcases/discovery.json", 15),
-    ("core/testcases/jwks-cache.json", 5),
-    ("core/testcases/jwt-verify.json", 7),
+    ("core/testcases/discovery.json", 17),
+    ("core/testcases/jwks-cache.json", 7),
+    ("core/testcases/jwt-verify.json", 16),
     ("pkce/testcases/authorize-url.json", 8),
     ("pkce/testcases/basic-auth.json", 3),
     ("pkce/testcases/begin-login-redirect-uri.json", 9),
@@ -17,11 +17,11 @@ const VECTORS: [(&str, usize); 15] = [
     ("pkce/testcases/pkce-flow.json", 3),
     ("pkce/testcases/redirect-uri.json", 14),
     ("pkce/testcases/sign-out-url.json", 3),
-    ("pkce/testcases/token-response.json", 19),
+    ("pkce/testcases/token-response.json", 23),
     ("pkce/testcases/web-redirect-uri.json", 18),
-    ("verify/testcases/access-token.json", 6),
-    ("verify/testcases/authz-check.json", 8),
-    ("verify/testcases/id-token.json", 26),
+    ("verify/testcases/access-token.json", 28),
+    ("verify/testcases/authz-check.json", 15),
+    ("verify/testcases/id-token.json", 30),
 ];
 
 fn root() -> &'static Path {

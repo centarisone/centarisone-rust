@@ -15,6 +15,6 @@ pub use flow::{PkceClient, PkceError, TokenSet};
 pub use loopback::{LoopbackError, Redirected, bind_loopback, wait_for_redirect};
 pub use redirect::{allows_redirect, is_literal_localhost, is_loopback_http_uri};
 #[cfg(feature = "token-store")]
-pub use store::{InMemoryTokenStore, TokenStore};
+pub use store::{InMemoryTokenStore, StoreError, TokenStore};
 
-pub(crate) use attempt::Secrets;
+pub(crate) use attempt::{CallbackRefused, EMPTY_CODE, Secrets, scope_text};

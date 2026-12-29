@@ -2,17 +2,20 @@
 //! `contract/auth/core/jwks-cache.md`.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::util::lock;
+use super::util::{Failure, lock, unix_secs};
 use super::{CoreError, json_object};
 
 /// One RSA signing key as published in a JWK Set. Only the fields `centarisone` publishes for
 /// an RS256 key are kept; others are ignored.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Jwk {
     pub kid: String,
     pub kty: String,
@@ -25,13 +28,15 @@ pub struct Jwk {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct JwkSet {
     #[serde(default)]
     pub keys: Vec<Jwk>,
 }
 
 impl JwkSet {
-    /// Leaves out a key of another type (RFC 7517 §5), so that a new kind of key stops nobody.
+    /// Keeps the keys that can verify an RS256 signature. Another kind of key is no error
+    /// (RFC 7517 §5), so that a new one stops nobody.
     pub fn from_json(json: &str) -> Result<Self, CoreError> {
         #[derive(Deserialize)]
         struct Raw {
@@ -39,12 +44,7 @@ impl JwkSet {
         }
         let raw: Raw = json_object(json).map_err(|e| CoreError::Jwks(e.to_string()))?;
         Ok(Self {
-            keys: raw
-                .keys
-                .into_iter()
-                .filter_map(|key| serde_json::from_value::<Jwk>(key).ok())
-                .filter(|key| key.kty == "RSA")
-                .collect(),
+            keys: raw.keys.into_iter().filter_map(usable_key).collect(),
         })
     }
 
@@ -53,23 +53,38 @@ impl JwkSet {
     }
 }
 
+fn usable_key(key: Value) -> Option<Jwk> {
+    if key.get("use").is_some_and(|u| u != "sig") {
+        return None;
+    }
+    let key: Jwk = serde_json::from_value(key).ok()?;
+    let modulus_bytes = B64.decode(&key.n).ok()?.len();
+    let usable = key.kty == "RSA"
+        && key.alg.as_deref().is_none_or(|alg| alg == "RS256")
+        && (256..=1025).contains(&modulus_bytes)
+        && B64.decode(&key.e).is_ok_and(|e| !e.is_empty());
+    usable.then_some(key)
+}
+
+/// Unknown `kid`s come from whoever sends tokens, so what they cause is limited.
+const MAX_KID_BYTES: usize = 256;
+const MAX_CONFIRMED_MISSING: usize = 1000;
+const UNKNOWN_KID_PAUSE_SECS: u64 = 10;
+
 struct Cached {
     fetched_at_secs: u64,
     set: JwkSet,
-    /// `kid`s that a lookup already found to be absent from `set`: the same unknown `kid` causes
-    /// no second fetch.
+    /// `kid`s that a fetch already showed to be absent from `set`: they cause no second fetch.
     confirmed_missing: HashSet<String>,
 }
-
-/// Unknown `kid`s come from whoever sends tokens, so their number is bounded.
-const MAX_CONFIRMED_MISSING: usize = 1024;
 
 #[derive(Default)]
 struct State {
     cached: Option<Cached>,
     fetch_count: usize,
-    attempts: u64,
-    last_failure: Option<CoreError>,
+    failure: Option<Failure>,
+    /// When an unknown `kid` last caused a fetch.
+    unknown_kid_fetch_at: Option<u64>,
 }
 
 /// A JWKS cache in front of a fetcher. `F` returns the current set from `jwks_uri` (typically an
@@ -86,7 +101,7 @@ pub struct CachedJwks<F> {
 
 impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
     pub fn new(ttl_secs: u64, fetch: F) -> Self {
-        Self::with_clock(ttl_secs, fetch, real_clock)
+        Self::with_clock(ttl_secs, fetch, unix_secs)
     }
 
     /// Same as [`new`](Self::new) but with an injectable clock, so a test can move time forward
@@ -109,67 +124,103 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
         lock(&self.state).fetch_count
     }
 
-    /// Looks up `kid`, with one fetch when the cache is empty or stale, or when this `kid` was
-    /// never looked up in the cached set.
+    /// Looks up `kid`. An unknown one causes a fetch, but only once in 10 seconds for all unknown
+    /// ones together; in between it is unknown at once, and while a fetch runs it waits for that one. [`CoreError::UnknownKid`] is about the
+    /// token; any other error means that the keys could not be read.
     pub fn find(&self, kid: &str) -> Result<Jwk, CoreError> {
-        self.load(|c| c.set.find(kid).is_some() || c.confirmed_missing.contains(kid))?;
-
-        let mut state = lock(&self.state);
-        if let Some(cached) = state.cached.as_mut() {
-            if let Some(jwk) = cached.set.find(kid) {
-                return Ok(jwk.clone());
-            }
-            if cached.confirmed_missing.len() >= MAX_CONFIRMED_MISSING {
-                cached.confirmed_missing.clear();
-            }
-            cached.confirmed_missing.insert(kid.to_string());
+        if kid.len() > MAX_KID_BYTES {
+            return Err(CoreError::UnknownKid(None));
         }
-        Err(CoreError::UnknownKid(Some(kid.to_string())))
-    }
-
-    /// Fetches when the cache is empty or stale. Called before a code or refresh token is spent,
-    /// so that keys that cannot be read do not cost the person their sign-in.
-    pub(crate) fn warm(&self) -> Result<(), CoreError> {
-        self.load(|_| true)
-    }
-
-    /// Fetches once, unless a fresh set is `enough`.
-    fn load(&self, enough: impl Fn(&Cached) -> bool) -> Result<(), CoreError> {
-        let attempts_seen = {
-            let state = lock(&self.state);
-            if self.answers(&state, &enough) {
-                return Ok(());
-            }
-            state.attempts
-        };
-
-        let _turn = lock(&self.fetching);
-        {
-            let state = lock(&self.state);
-            if self.answers(&state, &enough) {
-                return Ok(());
-            }
-            // The fetch this caller waited for failed: a queue does not try it one by one.
-            if state.attempts != attempts_seen
-                && let Some(failure) = &state.last_failure
-            {
-                return Err(failure.clone());
-            }
+        if self.warm()? {
+            return self.look_up_in_new_set(kid);
         }
 
         let now = (self.clock)();
-        let fetched = (self.fetch)();
         let mut state = lock(&self.state);
-        state.attempts += 1;
+        let unknown = || Err(CoreError::UnknownKid(Some(kid.to_string())));
+        if let Some(cached) = &state.cached {
+            if let Some(jwk) = cached.set.find(kid) {
+                return Ok(jwk.clone());
+            }
+            if cached.confirmed_missing.contains(kid) {
+                return unknown();
+            }
+        }
+        if let Some(e) = state.failure.as_ref().and_then(Failure::still_counts) {
+            return Err(e);
+        }
+        let _turn = match self.fetching.try_lock() {
+            Ok(turn) => turn,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                drop(state);
+                return self.wait_for_the_running_fetch(kid);
+            }
+        };
+        let pausing = state
+            .unknown_kid_fetch_at
+            .is_some_and(|at| is_within(now, at, UNKNOWN_KID_PAUSE_SECS));
+        if pausing {
+            return unknown();
+        }
+        state.unknown_kid_fetch_at = Some(now);
+        drop(state);
+        self.fetch_set()?;
+        self.look_up_in_new_set(kid)
+    }
+
+    /// Right after a rotation many good tokens carry a `kid` that only this fetch brings.
+    fn wait_for_the_running_fetch(&self, kid: &str) -> Result<Jwk, CoreError> {
+        drop(lock(&self.fetching));
+        let state = lock(&self.state);
+        if let Some(jwk) = state.cached.as_ref().and_then(|c| c.set.find(kid)) {
+            return Ok(jwk.clone());
+        }
+        match &state.failure {
+            Some(failure) => Err(failure.error()),
+            None => Err(CoreError::UnknownKid(Some(kid.to_string()))),
+        }
+    }
+
+    /// Fetches when the cache is empty or stale. `true` when the set is newer than this call.
+    pub(super) fn warm(&self) -> Result<bool, CoreError> {
+        if self.is_fresh() {
+            return Ok(false);
+        }
+        let _turn = lock(&self.fetching);
+        if self.is_fresh() {
+            return Ok(true);
+        }
+        if let Some(e) = lock(&self.state)
+            .failure
+            .as_ref()
+            .and_then(Failure::still_counts)
+        {
+            return Err(e);
+        }
+        self.fetch_set()?;
+        Ok(true)
+    }
+
+    /// The caller holds `fetching`.
+    fn fetch_set(&self) -> Result<(), CoreError> {
+        let now = (self.clock)();
+        let fetched = (self.fetch)().and_then(|set| {
+            if set.keys.is_empty() {
+                return Err(CoreError::Jwks("no usable RSA key".into()));
+            }
+            Ok(set)
+        });
+        let mut state = lock(&self.state);
+        state.fetch_count += 1;
         let set = match fetched {
             Ok(set) => set,
             Err(e) => {
-                state.last_failure = Some(e.clone());
+                state.failure = Some(Failure::new(&e));
                 return Err(e);
             }
         };
-        state.last_failure = None;
-        state.fetch_count += 1;
+        state.failure = None;
         let mut confirmed_missing = state
             .cached
             .take()
@@ -184,22 +235,32 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
         Ok(())
     }
 
-    fn answers(&self, state: &State, enough: impl Fn(&Cached) -> bool) -> bool {
+    fn look_up_in_new_set(&self, kid: &str) -> Result<Jwk, CoreError> {
+        let mut state = lock(&self.state);
+        if let Some(cached) = state.cached.as_mut() {
+            if let Some(jwk) = cached.set.find(kid) {
+                return Ok(jwk.clone());
+            }
+            if cached.confirmed_missing.len() >= MAX_CONFIRMED_MISSING {
+                cached.confirmed_missing.clear();
+            }
+            cached.confirmed_missing.insert(kid.to_string());
+        }
+        Err(CoreError::UnknownKid(Some(kid.to_string())))
+    }
+
+    fn is_fresh(&self) -> bool {
         let now = (self.clock)();
-        state.cached.as_ref().is_some_and(|c| {
-            // A clock that went back makes the set stale, not fresh for ever.
-            now.checked_sub(c.fetched_at_secs)
-                .is_some_and(|age| age < self.ttl_secs)
-                && enough(c)
-        })
+        lock(&self.state)
+            .cached
+            .as_ref()
+            .is_some_and(|c| is_within(now, c.fetched_at_secs, self.ttl_secs))
     }
 }
 
-fn real_clock() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_secs()
+/// A clock that went back ends the time, so that nothing stays fresh for ever.
+fn is_within(now: u64, since: u64, secs: u64) -> bool {
+    now.checked_sub(since).is_some_and(|age| age < secs)
 }
 
 #[cfg(test)]
@@ -283,16 +344,105 @@ mod tests {
         }
     }
 
+    fn key(kid: &str, change: Value) -> Value {
+        let mut key = serde_json::json!({
+            "kid": kid, "kty": "RSA", "n": B64.encode([255; 256]), "e": "AQAB",
+        });
+        for (name, value) in change.as_object().unwrap() {
+            key[name] = value.clone();
+        }
+        key
+    }
+
     #[test]
-    fn a_key_of_another_type_is_left_out() {
-        let set = JwkSet::from_json(
-            r#"{"keys":[{"kid":"ec","kty":"EC","crv":"P-256","x":"x","y":"y"},
-                {"kid":"a","kty":"RSA","n":"n","e":"AQAB"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(set.keys.len(), 1);
-        assert!(set.find("a").is_some());
+    fn a_key_that_cannot_verify_is_left_out() {
+        use serde_json::json;
+        let keys = [
+            key("a", json!({})),
+            key("b", json!({"use": "sig", "alg": "RS256"})),
+            key("enc", json!({"use": "enc"})),
+            key("other-alg", json!({"alg": "RS512"})),
+            key("short", json!({"n": "AQAB"})),
+            key("not-base64", json!({"n": "=="})),
+            json!({"kid": "ec", "kty": "EC", "crv": "P-256", "x": "x", "y": "y"}),
+            json!("x"),
+        ];
+        let set = JwkSet::from_json(&json!({"keys": keys}).to_string()).unwrap();
+        let kids: Vec<&str> = set.keys.iter().map(|k| &*k.kid).collect();
+        assert_eq!(kids, ["a", "b"]);
         assert!(JwkSet::from_json(r#"{"error":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn a_set_without_a_usable_key_is_a_failure_and_the_old_set_stays() {
+        let calls = AtomicU64::new(0);
+        let cache = CachedJwks::new(300, || match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(set_of(&["a".into()])),
+            _ => Ok(JwkSet::default()),
+        });
+        assert!(cache.find("a").is_ok());
+        assert!(matches!(cache.find("b"), Err(CoreError::Jwks(_))));
+        assert!(matches!(cache.find("c"), Err(CoreError::Jwks(_))));
+        assert!(cache.find("a").is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_long_kid_causes_no_fetch() {
+        let cache = CachedJwks::new(300, || Ok(set_of(&["a".into()])));
+        let long = "k".repeat(MAX_KID_BYTES + 1);
+        assert!(matches!(cache.find(&long), Err(CoreError::UnknownKid(_))));
+        assert_eq!(cache.fetch_count(), 0);
+    }
+
+    #[test]
+    fn lookups_during_a_fetch_take_its_answer_and_start_no_other() {
+        let (started, has_started) = std::sync::mpsc::channel();
+        let calls = AtomicU64::new(0);
+        let cache = CachedJwks::new(300, || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(set_of(&["a".into()]));
+            }
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(set_of(&["a".into(), "b".into()]))
+        });
+        assert!(cache.find("a").is_ok());
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(cache.find("b").is_ok()));
+            has_started.recv().unwrap();
+            for _ in 0..10 {
+                s.spawn(|| assert!(cache.find("b").is_ok()));
+            }
+            s.spawn(|| {
+                let got = cache.find("made-up");
+                assert!(matches!(got, Err(CoreError::UnknownKid(_))));
+            });
+        });
+        assert_eq!(cache.fetch_count(), 2);
+    }
+
+    #[test]
+    fn lookups_during_a_fetch_that_fails_get_its_failure() {
+        let (started, has_started) = std::sync::mpsc::channel();
+        let calls = AtomicU64::new(0);
+        let cache = CachedJwks::new(300, || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(set_of(&["a".into()]));
+            }
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            Err(CoreError::Jwks("down".into()))
+        });
+        assert!(cache.find("a").is_ok());
+        std::thread::scope(|s| {
+            for _ in 0..5 {
+                s.spawn(|| assert!(matches!(cache.find("b"), Err(CoreError::Jwks(_)))));
+            }
+            has_started.recv().unwrap();
+            assert!(cache.find("a").is_ok());
+        });
+        assert_eq!(cache.fetch_count(), 2);
     }
 
     #[test]
@@ -327,6 +477,7 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(1100));
         assert!(cache.find("a").is_err());
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -371,12 +522,14 @@ mod tests {
 
     #[test]
     fn the_list_of_unknown_kids_is_bounded() {
-        let cache = CachedJwks::new(300, || Ok(set_of(&["a".into()])));
+        let now = AtomicU64::new(0);
+        let clock = move || now.fetch_add(UNKNOWN_KID_PAUSE_SECS, Ordering::SeqCst);
+        let cache = CachedJwks::with_clock(u64::MAX, || Ok(set_of(&["a".into()])), clock);
         for i in 0..(2 * MAX_CONFIRMED_MISSING + 5) {
             assert!(cache.find(&format!("unknown-{i}")).is_err());
         }
         let state = lock(&cache.state);
         let missing = &state.cached.as_ref().unwrap().confirmed_missing;
-        assert!(missing.len() <= MAX_CONFIRMED_MISSING);
+        assert!((1..=MAX_CONFIRMED_MISSING).contains(&missing.len()));
     }
 }

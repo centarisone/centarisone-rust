@@ -4,6 +4,10 @@
 //! It is synchronous on purpose: a desktop application has no async runtime, and none is forced
 //! on it.
 
+use std::sync::Arc;
+#[cfg(feature = "ureq-fetch")]
+use std::time::Duration;
+
 use super::CoreError;
 
 /// The most that is read of one answer: 1 MiB.
@@ -12,9 +16,19 @@ pub const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// A response that reached the server: status and body are the caller's to interpret. Only a
 /// request that never got a response (DNS, connection, timeout, TLS) is a [`CoreError::Fetch`].
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+}
+
+impl HttpResponse {
+    pub fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+        }
+    }
 }
 
 /// Without the body, which can hold tokens.
@@ -32,7 +46,7 @@ impl std::fmt::Debug for HttpResponse {
 ///
 /// - It follows no redirect: a 3xx is returned as it is.
 /// - It sends a request once. A code or refresh token works once.
-/// - It has a time limit, and reads at most [`MAX_ANSWER_BYTES`] of an answer.
+/// - It has a time limit, for the connection and TLS too, and reads at most [`MAX_ANSWER_BYTES`] of an answer.
 /// - It writes no header, form or body to a log or into an error.
 pub trait HttpFetch {
     fn get(&self, url: &str) -> Result<HttpResponse, CoreError>;
@@ -60,40 +74,121 @@ pub trait HttpFetchBasic: HttpFetch {
     ) -> Result<HttpResponse, CoreError>;
 }
 
+impl<T: HttpFetch + ?Sized> HttpFetch for Arc<T> {
+    fn get(&self, url: &str) -> Result<HttpResponse, CoreError> {
+        (**self).get(url)
+    }
+
+    fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<HttpResponse, CoreError> {
+        (**self).post_form(url, form)
+    }
+
+    fn post_json_bearer(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        body: &str,
+    ) -> Result<HttpResponse, CoreError> {
+        (**self).post_json_bearer(url, bearer_token, body)
+    }
+}
+
+impl<T: HttpFetchBasic + ?Sized> HttpFetchBasic for Arc<T> {
+    fn post_form_basic(
+        &self,
+        url: &str,
+        authorization: &str,
+        form: &[(&str, &str)],
+    ) -> Result<HttpResponse, CoreError> {
+        (**self).post_form_basic(url, authorization, form)
+    }
+}
+
 /// The default [`HttpFetch`], built on `ureq` (blocking, no async runtime): 10 seconds for a
-/// whole request, no redirect, no retry, and [`MAX_ANSWER_BYTES`] of an answer.
+/// request, no redirect, no retry, [`MAX_ANSWER_BYTES`] of an answer, and no proxy from the
+/// environment. A clone shares its settings.
 #[cfg(feature = "ureq-fetch")]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UreqFetch;
+#[derive(Clone)]
+pub struct UreqFetch {
+    agent: ureq::Agent,
+    limit: Duration,
+}
 
 #[cfg(feature = "ureq-fetch")]
 mod with_ureq {
     use std::io::Read as _;
-    use std::sync::LazyLock;
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use super::{CoreError, HttpFetch, HttpFetchBasic, HttpResponse, MAX_ANSWER_BYTES, UreqFetch};
 
-    // ureq sends a request again when a connection from its pool turns out to be closed.
-    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| agent(Duration::from_secs(10)));
+    impl Default for UreqFetch {
+        fn default() -> Self {
+            Self::with_timeout(Duration::from_secs(10))
+        }
+    }
 
-    pub(super) fn agent(limit: Duration) -> ureq::Agent {
-        ureq::AgentBuilder::new()
-            .timeout(limit)
-            .redirects(0)
-            .max_idle_connections(0)
-            .try_proxy_from_env(false)
-            .user_agent(concat!("centarisone-rust/", env!("CARGO_PKG_VERSION")))
-            .build()
+    impl std::fmt::Debug for UreqFetch {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("UreqFetch")
+                .field("timeout", &self.limit)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl UreqFetch {
+        /// `limit` is for a whole request: DNS, connection, TLS and answer. There is always one:
+        /// it is kept between a millisecond and an hour.
+        pub fn with_timeout(limit: Duration) -> Self {
+            let limit = limit.clamp(Duration::from_millis(1), Duration::from_secs(3600));
+            // ureq sends a request again when a connection from its pool turns out to be closed.
+            let agent = ureq::AgentBuilder::new()
+                .timeout(limit)
+                .redirects(0)
+                .max_idle_connections(0)
+                .try_proxy_from_env(false)
+                .user_agent(concat!("centarisone-rust/", env!("CARGO_PKG_VERSION")))
+                .build();
+            Self { agent, limit }
+        }
+
+        /// ureq's own limit covers neither DNS nor a TLS handshake that comes byte by byte, so
+        /// the request runs on a thread that nobody waits for longer than the limit.
+        fn run(
+            &self,
+            url: &str,
+            send: impl FnOnce(&ureq::Agent, &str) -> Result<HttpResponse, CoreError> + Send + 'static,
+        ) -> Result<HttpResponse, CoreError> {
+            let (done, wait) = mpsc::channel();
+            let (agent, address) = (self.agent.clone(), url.to_string());
+            std::thread::Builder::new()
+                .name("centarisone-http".into())
+                .spawn(move || {
+                    let _ = done.send(send(&agent, &address));
+                })
+                .map_err(|e| failed(url, e.kind().to_string()))?;
+            wait.recv_timeout(self.limit).unwrap_or_else(|e| {
+                Err(failed(
+                    url,
+                    match e {
+                        mpsc::RecvTimeoutError::Timeout => "the time limit is over".into(),
+                        mpsc::RecvTimeoutError::Disconnected => "the request stopped".into(),
+                    },
+                ))
+            })
+        }
     }
 
     impl HttpFetch for UreqFetch {
         fn get(&self, url: &str) -> Result<HttpResponse, CoreError> {
-            answer(url, AGENT.get(url).call())
+            self.run(url, |agent, url| answer(url, agent.get(url).call()))
         }
 
         fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<HttpResponse, CoreError> {
-            answer(url, AGENT.post(url).send_form(form))
+            let form = owned(form);
+            self.run(url, move |agent, url| {
+                answer(url, agent.post(url).send_form(&borrowed(&form)))
+            })
         }
 
         fn post_json_bearer(
@@ -102,11 +197,14 @@ mod with_ureq {
             bearer_token: &str,
             body: &str,
         ) -> Result<HttpResponse, CoreError> {
-            let request = AGENT
-                .post(url)
-                .set("Content-Type", "application/json")
-                .set("Authorization", &format!("Bearer {bearer_token}"));
-            answer(url, request.send_string(body))
+            let (authorization, body) = (format!("Bearer {bearer_token}"), body.to_string());
+            self.run(url, move |agent, url| {
+                let request = agent
+                    .post(url)
+                    .set("Content-Type", "application/json")
+                    .set("Authorization", &authorization);
+                answer(url, request.send_string(&body))
+            })
         }
     }
 
@@ -117,16 +215,29 @@ mod with_ureq {
             authorization: &str,
             form: &[(&str, &str)],
         ) -> Result<HttpResponse, CoreError> {
-            let request = AGENT.post(url).set("Authorization", authorization);
-            answer(url, request.send_form(form))
+            let (authorization, form) = (authorization.to_string(), owned(form));
+            self.run(url, move |agent, url| {
+                let request = agent.post(url).set("Authorization", &authorization);
+                answer(url, request.send_form(&borrowed(&form)))
+            })
         }
     }
 
-    pub(super) fn answer(
+    fn owned(form: &[(&str, &str)]) -> Vec<(String, String)> {
+        form.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn borrowed(form: &[(String, String)]) -> Vec<(&str, &str)> {
+        form.iter().map(|(k, v)| (&**k, &**v)).collect()
+    }
+
+    fn answer(
         url: &str,
-        result: Result<ureq::Response, ureq::Error>,
+        sent: Result<ureq::Response, ureq::Error>,
     ) -> Result<HttpResponse, CoreError> {
-        let resp = match result {
+        let resp = match sent {
             Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
             Err(ureq::Error::Transport(e)) => {
                 // The other messages can hold a header line, and with it a token.
@@ -146,6 +257,7 @@ mod with_ureq {
         if body.len() > MAX_ANSWER_BYTES {
             return Err(CoreError::AnswerTooLarge {
                 url: url.to_string(),
+                status,
             });
         }
         Ok(HttpResponse {
@@ -169,17 +281,15 @@ mod tests {
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
-    /// Answers one request with `head`, then one byte every 50 ms.
-    fn slow_server() -> String {
+    /// Takes one connection, sends `first`, then `drip` every 50 ms.
+    fn slow_server(scheme: &str, first: &'static [u8], drip: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let url = format!("{scheme}://{}/", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
-                .unwrap();
-            while stream.write_all(b"x").is_ok() {
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+            stream.write_all(first).unwrap();
+            while stream.write_all(drip).is_ok() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
@@ -187,22 +297,31 @@ mod tests {
     }
 
     #[test]
-    fn the_time_limit_covers_an_answer_that_never_ends() {
-        let url = slow_server();
-        let start = Instant::now();
-        let result = with_ureq::answer(
-            &url,
-            with_ureq::agent(Duration::from_millis(500))
-                .get(&url)
-                .call(),
-        );
-        assert!(matches!(result, Err(CoreError::Fetch { .. })));
-        assert!(start.elapsed() < Duration::from_secs(5));
+    fn the_time_limit_covers_the_answer_and_the_tls_handshake() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n";
+        let tls_record = b"\x16\x03\x03\x3f\xff";
+        for url in [
+            slow_server("http", head, b"x"),
+            slow_server("https", tls_record, b"\x02"),
+        ] {
+            let start = Instant::now();
+            let result = UreqFetch::with_timeout(Duration::from_millis(500)).get(&url);
+            assert!(matches!(result, Err(CoreError::Fetch { .. })), "{url}");
+            assert!(start.elapsed() < Duration::from_secs(3), "{url}");
+        }
+    }
+
+    #[test]
+    fn any_time_limit_can_be_given() {
+        for limit in [Duration::ZERO, Duration::MAX] {
+            let result = UreqFetch::with_timeout(limit).get("http://127.0.0.1:1/");
+            assert!(matches!(result, Err(CoreError::Fetch { .. })));
+        }
     }
 
     #[test]
     fn a_header_that_cannot_be_sent_is_not_in_the_error() {
-        let err = UreqFetch
+        let err = UreqFetch::default()
             .post_json_bearer("http://127.0.0.1:9/", "SENTINEL\r\nX: y", "{}")
             .unwrap_err();
         assert!(!format!("{err} {err:?}").contains("SENTINEL"));
@@ -219,6 +338,9 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{}")
                 .unwrap();
         });
-        assert!(matches!(UreqFetch.get(&url), Err(CoreError::Fetch { .. })));
+        assert!(matches!(
+            UreqFetch::default().get(&url),
+            Err(CoreError::Fetch { .. })
+        ));
     }
 }

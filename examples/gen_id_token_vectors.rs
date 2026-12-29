@@ -64,6 +64,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         cases.push(json!({"name": name, "token": sign(&h, &c), "outcome": "ok", "claims": c}));
     }
 
+    let mut c = claims.clone();
+    c["organizations"] = json!([
+        {"organization_number": "2000000000000001", "slug": "one", "name": "One"},
+    ]);
+    c["nbf"] = json!(NOW);
+    cases.push(
+        json!({"name": "with_organizations", "token": sign(&header, &c), "outcome": "ok", "claims": c}),
+    );
+    let odd = json!({
+        "email": 1, "email_verified": "true", "name": ["Person"], "org_id": 2, "sid": 3,
+        "auth_time": "x", "iat": "x", "organizations": "one",
+    });
+    let (mut sent, mut read) = (claims.clone(), claims.clone());
+    for (claim, value) in odd.as_object().ok_or("an object")? {
+        sent[claim] = value.clone();
+        drop(read.as_object_mut().ok_or("an object")?.remove(claim));
+    }
+    cases.push(json!({
+        "name": "optional_claims_of_a_wrong_type", "token": sign(&header, &sent),
+        "outcome": "ok", "claims": read,
+    }));
+
     let mut refuse = |name: &str, reason: &str, token: String| {
         cases.push(json!({"name": name, "token": token, "outcome": "rejected", "reason": reason}));
     };
@@ -72,7 +94,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         h["typ"] = json!(typ);
         refuse(name, "wrong_typ", sign(&h, &claims));
     }
-    let bad: [(&str, &str, Change); 16] = [
+    let bad: [(&str, &str, Change); 18] = [
+        ("not_yet_valid", "not_yet_valid", |c| {
+            c["nbf"] = json!(NOW + 1)
+        }),
+        ("not_before_as_text", "not_yet_valid", |c| {
+            c["nbf"] = json!("1800000000")
+        }),
         ("another_issuer", "wrong_issuer", |c| {
             c["iss"] = json!("https://evil.example.com")
         }),

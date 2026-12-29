@@ -4,17 +4,20 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::attempt::{LoginAttempt, Secrets};
-use super::loopback::Redirected;
+use super::attempt::{CallbackRefused, EMPTY_CODE, LoginAttempt, Secrets, scope_text};
 use super::redirect::{is_literal_localhost, is_loopback_http_uri};
-use crate::core::{
-    CoreError, HttpFetch, Issuer, TokenError, ct_str_eq, is_https_or_local, now_secs, read_tokens,
-    verify_with_cache,
-};
+use crate::core::{CoreError, HttpFetch, Issuer, TokenError, now_secs, read_tokens, sent};
 use crate::verify::{IdClaims, IdTokenReason, check_id_token};
 
-#[derive(Debug, Error)]
+/// Holds no code, verifier or token, so it can go to a log.
+#[derive(Debug, Clone, Error)]
+#[non_exhaustive]
 pub enum PkceError {
+    #[error("the configuration is refused: {0}")]
+    InvalidConfig(&'static str),
+    /// No request went out.
+    #[error("an argument is refused: {0}")]
+    InvalidArgument(&'static str),
     #[error(
         "redirect_uri uses the literal hostname localhost; use 127.0.0.1 or ::1 instead (RFC 8252 8.3)"
     )]
@@ -24,14 +27,14 @@ pub enum PkceError {
     /// (`contract/auth/pkce/redirect-uri.md`).
     #[error("redirect_uri is not a loopback (127.0.0.1 or ::1) http URI")]
     NonLoopbackRedirect,
-    /// The issuer must be `https`; `http` only on `127.0.0.1`, `[::1]` or `localhost`.
-    #[error("the issuer is not an https address")]
-    InsecureIssuer,
+    /// The attempt was made for another issuer or `client_id`. No request went out.
+    #[error("the attempt is not one of this client")]
+    AttemptMismatch,
     /// Checked before any network call — a forged or crossed-attempt callback must not spend
     /// the authorization code.
     #[error("state does not match the one begin_login generated")]
     StateMismatch,
-    /// The callback named another issuer (RFC 9207). Checked before any network call too.
+    /// The callback named another issuer, or none (RFC 9207). Checked before any network call too.
     #[error("the callback's iss is not the configured issuer")]
     IssuerMismatch,
     #[error("id token's nonce does not match the one begin_login generated")]
@@ -46,19 +49,46 @@ pub enum PkceError {
     IdTokenRefused(IdTokenReason),
     #[error("token endpoint response was not a token response")]
     MalformedTokenResponse,
-    /// The token endpoint gave no tokens, or could not be reached.
+    /// The token endpoint gave no tokens, or CentarisOne could not be reached.
     #[error(transparent)]
     Token(#[from] TokenError),
+    /// The discovery document is of another issuer.
     #[error(transparent)]
-    Core(#[from] CoreError),
+    Core(CoreError),
+}
+
+impl PkceError {
+    fn from_core(e: CoreError, request_sent: bool) -> Self {
+        match e {
+            CoreError::InvalidConfig(why) => Self::InvalidConfig(why),
+            source if source.is_unavailable() => Self::Token(TokenError::Unavailable {
+                source,
+                request_sent,
+            }),
+            other => Self::Core(other),
+        }
+    }
+}
+
+impl From<CallbackRefused> for PkceError {
+    fn from(refused: CallbackRefused) -> Self {
+        match refused {
+            CallbackRefused::OtherClient => Self::AttemptMismatch,
+            CallbackRefused::State => Self::StateMismatch,
+            CallbackRefused::Issuer => Self::IssuerMismatch,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct TokenSet {
     pub access_token: String,
+    /// Only when `offline_access` was given.
     pub refresh_token: Option<String>,
     pub id_token: String,
-    pub expires_in: i64,
+    /// Seconds, when the answer says it.
+    pub expires_in: Option<i64>,
 }
 
 impl std::fmt::Debug for TokenSet {
@@ -82,25 +112,36 @@ pub struct PkceClient<Http> {
     issuer: Issuer<Http>,
 }
 
+impl<Http> std::fmt::Debug for PkceClient<Http> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkceClient")
+            .field("issuer", &self.issuer.base())
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<Http: HttpFetch + Send + Sync + 'static> PkceClient<Http> {
     /// `issuer_url` is the only address to configure: the others come from its
-    /// `/.well-known/openid-configuration`.
+    /// `/.well-known/openid-configuration`, which is read when it is first needed.
     pub fn new(issuer_url: &str, client_id: &str, http: Http) -> Result<Self, PkceError> {
-        if !is_https_or_local(issuer_url) {
-            return Err(PkceError::InsecureIssuer);
+        if client_id.is_empty() {
+            return Err(PkceError::InvalidConfig("client_id is empty"));
         }
+        let issuer = Issuer::new(issuer_url, http).map_err(|e| PkceError::from_core(e, false))?;
         Ok(Self {
             client_id: client_id.to_string(),
-            issuer: Issuer::discover(issuer_url, http)?,
+            issuer,
         })
     }
 
     /// `redirect_uri` must be a loopback URI using the literal IP (`127.0.0.1`/`::1`), never
-    /// `localhost` (`contract/auth/pkce/redirect-uri.md`).
+    /// `localhost` (`contract/auth/pkce/redirect-uri.md`). `scopes` is
+    /// `openid email profile offline_access` unless given, and must hold `openid`.
     pub fn begin_login(
         &self,
         redirect_uri: &str,
-        scopes: &[&str],
+        scopes: Option<&[&str]>,
     ) -> Result<LoginAttempt, PkceError> {
         if is_literal_localhost(redirect_uri) {
             return Err(PkceError::LocalhostRedirect);
@@ -108,57 +149,50 @@ impl<Http: HttpFetch + Send + Sync + 'static> PkceClient<Http> {
         if !is_loopback_http_uri(redirect_uri) {
             return Err(PkceError::NonLoopbackRedirect);
         }
-        Ok(Secrets::generate().into_attempt(
-            &self.issuer.discovery.authorization_endpoint,
-            &self.client_id,
-            redirect_uri,
-            &scopes.join(" "),
-            &[],
-        )?)
+        let scope = scope_text(scopes).map_err(PkceError::InvalidArgument)?;
+        let before = |e| PkceError::from_core(e, false);
+        let discovery = self.issuer.discovery().map_err(before)?;
+        Secrets::generate()
+            .into_attempt(
+                &discovery.authorization_endpoint,
+                self.issuer.base(),
+                &self.client_id,
+                redirect_uri,
+                &scope,
+                &[],
+            )
+            .map_err(before)
     }
 
-    /// Exchanges what [`super::wait_for_redirect`] returned. Checks `state` and `iss` before any
-    /// request, and returns the claims of the ID token with the tokens.
-    pub fn exchange_redirect(
+    /// Whether a callback belongs to `attempt`, for one that carries `error` in place of `code`.
+    /// Until it passes, ignore the callback and keep the attempt: anyone can make such a link.
+    pub fn check_callback(
         &self,
         attempt: &LoginAttempt,
-        redirected: &Redirected,
-    ) -> Result<(TokenSet, IdClaims), PkceError> {
-        self.exchange(
-            attempt,
-            &redirected.code,
-            &redirected.state,
-            redirected.iss.as_deref(),
-        )
+        state: &str,
+        iss: Option<&str>,
+    ) -> Result<(), PkceError> {
+        Ok(attempt.check_callback(self.issuer.base(), &self.client_id, state, iss)?)
     }
 
-    /// As [`exchange_redirect`](Self::exchange_redirect) for a caller that has no `iss` and needs
-    /// no claims. A callback that did carry `iss` goes through `exchange_redirect`.
+    /// Finishes a sign-in with what the callback carried. A callback without `iss` is refused.
+    /// The code is sent once: after an error start again, unless it is
+    /// [`TokenError::Unavailable`] with `request_sent: false`.
     pub fn exchange_code(
         &self,
         attempt: &LoginAttempt,
         code: &str,
-        returned_state: &str,
-    ) -> Result<TokenSet, PkceError> {
-        self.exchange(attempt, code, returned_state, None)
-            .map(|(tokens, _)| tokens)
-    }
-
-    fn exchange(
-        &self,
-        attempt: &LoginAttempt,
-        code: &str,
-        returned_state: &str,
-        returned_iss: Option<&str>,
+        state: &str,
+        iss: Option<&str>,
     ) -> Result<(TokenSet, IdClaims), PkceError> {
-        if returned_state.is_empty() || !ct_str_eq(returned_state, &attempt.state) {
-            return Err(PkceError::StateMismatch);
+        self.check_callback(attempt, state, iss)?;
+        if code.is_empty() {
+            return Err(PkceError::InvalidArgument(EMPTY_CODE));
         }
-        let discovery = &self.issuer.discovery;
-        if returned_iss.is_some_and(|iss| !self.issuer.is_named_by(iss)) {
-            return Err(PkceError::IssuerMismatch);
-        }
-        self.issuer.keys.warm()?;
+        let discovery = self
+            .issuer
+            .prepare()
+            .map_err(|e| PkceError::from_core(e, false))?;
 
         let form = [
             ("grant_type", "authorization_code"),
@@ -168,23 +202,22 @@ impl<Http: HttpFetch + Send + Sync + 'static> PkceClient<Http> {
             ("client_id", self.client_id.as_str()),
         ];
         let url = &discovery.token_endpoint;
-        let resp = match self.issuer.http.post_form(url, &form) {
-            Err(e) if e.is_unavailable() => return Err(TokenError::Unavailable(e).into()),
-            other => other?,
-        };
+        let resp = sent(self.issuer.http.post_form(url, &form))?;
         let answer = match read_tokens(url, &resp) {
             Err(TokenError::Unexpected { status: 200, .. }) => {
                 return Err(PkceError::MalformedTokenResponse);
             }
             other => other?,
         };
-        let expires_in = answer
-            .expires_in()
-            .ok_or(PkceError::MalformedTokenResponse)?;
+        let expires_in = answer.expires_in();
         let id_token = answer.id_token.ok_or(PkceError::MissingIdToken)?;
+        let (outcome, issuer) = self
+            .issuer
+            .check(&id_token)
+            .map_err(|e| PkceError::from_core(e, true))?;
         let claims = check_id_token(
-            verify_with_cache(&id_token, &self.issuer.keys)?,
-            &discovery.issuer,
+            outcome,
+            &issuer,
             &self.client_id,
             &attempt.nonce,
             now_secs(),
@@ -197,7 +230,7 @@ impl<Http: HttpFetch + Send + Sync + 'static> PkceClient<Http> {
 
         let tokens = TokenSet {
             access_token: answer.access_token,
-            refresh_token: answer.refresh_token,
+            refresh_token: answer.refresh_token.filter(|t| !t.is_empty()),
             id_token,
             expires_in,
         };
@@ -276,8 +309,7 @@ mod tests {
     }
 
     fn client(http: FakeHttp) -> PkceClient<FakeHttp> {
-        PkceClient::new(ISSUER, "app_01", http)
-            .expect("client construction (discovery) should succeed")
+        PkceClient::new(ISSUER, "app_01", http).expect("client construction should succeed")
     }
 
     fn fake_http_with_id_token(nonce: &str) -> (FakeHttp, String) {
@@ -326,7 +358,7 @@ mod tests {
     fn begin_login_rejects_literal_localhost() {
         let (http, _) = fake_http_with_id_token("whatever");
         let c = client(http);
-        let result = c.begin_login("http://localhost:0/callback", &["openid"]);
+        let result = c.begin_login("http://localhost:0/callback", Some(&["openid"]));
         assert!(matches!(result, Err(PkceError::LocalhostRedirect)));
     }
 
@@ -334,7 +366,7 @@ mod tests {
     fn begin_login_rejects_a_fully_remote_redirect_uri() {
         let (http, _) = fake_http_with_id_token("whatever");
         let c = client(http);
-        let result = c.begin_login("https://attacker.example.com/callback", &["openid"]);
+        let result = c.begin_login("https://attacker.example.com/callback", Some(&["openid"]));
         assert!(matches!(result, Err(PkceError::NonLoopbackRedirect)));
     }
 
@@ -342,7 +374,7 @@ mod tests {
     fn begin_login_rejects_https_on_loopback() {
         let (http, _) = fake_http_with_id_token("whatever");
         let c = client(http);
-        let result = c.begin_login("https://127.0.0.1:0/callback", &["openid"]);
+        let result = c.begin_login("https://127.0.0.1:0/callback", Some(&["openid"]));
         assert!(matches!(result, Err(PkceError::NonLoopbackRedirect)));
     }
 
@@ -364,7 +396,7 @@ mod tests {
         let (http, _) = fake_http_with_id_token("whatever");
         let c = client(http);
         for case in &cases {
-            let result = c.begin_login(&case.redirect_uri, &["openid"]);
+            let result = c.begin_login(&case.redirect_uri, Some(&["openid"]));
             assert_eq!(result.is_ok(), case.allowed, "case {:?}", case.name);
         }
     }
@@ -374,7 +406,10 @@ mod tests {
         let (http, _) = fake_http_with_id_token("whatever");
         let c = client(http);
         let attempt = c
-            .begin_login("http://127.0.0.1:54321/callback", &["openid", "email"])
+            .begin_login(
+                "http://127.0.0.1:54321/callback",
+                Some(&["openid", "email"]),
+            )
             .unwrap();
         assert!(attempt.authorize_url.contains("code_challenge_method=S256"));
         assert!(attempt.authorize_url.contains("response_type=code"));
@@ -386,16 +421,14 @@ mod tests {
         let (http, _) = fake_http_with_id_token("whatever");
         let c = client(http);
         let attempt = c
-            .begin_login("http://127.0.0.1:0/callback", &["openid"])
+            .begin_login("http://127.0.0.1:0/callback", Some(&["openid"]))
             .unwrap();
 
         let err = c
-            .exchange_code(&attempt, "some-code", "not-the-right-state")
+            .exchange_code(&attempt, "some-code", "not-the-right-state", Some(ISSUER))
             .unwrap_err();
         assert!(matches!(err, PkceError::StateMismatch));
-        // The only call so far is the discovery fetch at construction time, from
-        // `PkceClient::new` (the JWKS itself is fetched lazily, on the first `find`) —
-        // never a POST to the token endpoint.
+        // The only call so far is the discovery fetch of `begin_login`.
         assert!(
             !c.issuer
                 .http
@@ -414,14 +447,14 @@ mod tests {
         let (http, _id_token) = fake_http_with_id_token(attempt_nonce_placeholder);
         let c = client(http);
         let mut attempt = c
-            .begin_login("http://127.0.0.1:0/callback", &["openid"])
+            .begin_login("http://127.0.0.1:0/callback", Some(&["openid"]))
             .unwrap();
         // The fixture's id_token was minted with a fixed nonce; force the attempt to match it
         // so this test exercises the real verification path end to end.
         attempt.nonce = attempt_nonce_placeholder.to_string();
 
-        let tokens = c
-            .exchange_code(&attempt, "some-code", &attempt.state)
+        let (tokens, _) = c
+            .exchange_code(&attempt, "some-code", &attempt.state, Some(ISSUER))
             .expect("should exchange");
         assert_eq!(tokens.access_token, "at_abc");
     }
@@ -431,11 +464,11 @@ mod tests {
         let (http, _id_token) = fake_http_with_id_token("a-different-nonce-than-the-attempt-has");
         let c = client(http);
         let attempt = c
-            .begin_login("http://127.0.0.1:0/callback", &["openid"])
+            .begin_login("http://127.0.0.1:0/callback", Some(&["openid"]))
             .unwrap();
 
         let err = c
-            .exchange_code(&attempt, "some-code", &attempt.state)
+            .exchange_code(&attempt, "some-code", &attempt.state, Some(ISSUER))
             .unwrap_err();
         assert!(matches!(err, PkceError::NonceMismatch));
     }
@@ -462,7 +495,7 @@ mod tests {
             let (http, _id_token) = fake_http_with_id_token(attempt_nonce_placeholder);
             let c = client(http);
             let mut attempt = c
-                .begin_login("http://127.0.0.1:0/callback", &["openid"])
+                .begin_login("http://127.0.0.1:0/callback", Some(&["openid"]))
                 .expect("begin_login should succeed");
             attempt.state = case.attempt_state.clone();
 
@@ -471,11 +504,13 @@ mod tests {
                     // Only a real `Ok` proves the state check actually ran and passed; also
                     // align the nonce so the rest of `exchange_code` can succeed too.
                     attempt.nonce = attempt_nonce_placeholder.to_string();
-                    let result = c.exchange_code(&attempt, "some-code", &case.returned_state);
+                    let result =
+                        c.exchange_code(&attempt, "some-code", &case.returned_state, Some(ISSUER));
                     assert!(result.is_ok(), "case {:?}: {:?}", case.name, result.err());
                 }
                 "state_mismatch" => {
-                    let result = c.exchange_code(&attempt, "some-code", &case.returned_state);
+                    let result =
+                        c.exchange_code(&attempt, "some-code", &case.returned_state, Some(ISSUER));
                     assert!(
                         matches!(result, Err(PkceError::StateMismatch)),
                         "case {:?}: got {:?}",

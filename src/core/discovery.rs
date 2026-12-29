@@ -1,13 +1,13 @@
 //! Parsing a centarisone OIDC discovery document. Contract: `contract/auth/core/discovery.md`.
 
 use serde::Deserialize;
-use url::Url;
 
-use super::{CoreError, json_object};
+use super::{CoreError, https_or_local, json_object};
 
 /// The fields a client needs out of `/.well-known/openid-configuration`. Unknown fields in the
 /// source document are ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Discovery {
     pub issuer: String,
     pub authorization_endpoint: String,
@@ -38,35 +38,30 @@ struct Raw {
 /// refresh tokens and client secrets go to these addresses.
 pub fn parse_discovery(json: &str) -> Result<Discovery, CoreError> {
     let raw: Raw = json_object(json).map_err(|e| CoreError::Discovery(e.to_string()))?;
-    let issuer =
-        Url::parse(&raw.issuer).map_err(|_| CoreError::Discovery("issuer is not a URL".into()))?;
-    let endpoints = [
-        ("authorization_endpoint", Some(&raw.authorization_endpoint)),
-        ("token_endpoint", Some(&raw.token_endpoint)),
-        ("jwks_uri", Some(&raw.jwks_uri)),
-        ("revocation_endpoint", raw.revocation_endpoint.as_ref()),
-        ("end_session_endpoint", raw.end_session_endpoint.as_ref()),
-    ];
-    for (name, endpoint) in endpoints {
-        if endpoint.is_some_and(|e| !on_origin_of(&issuer, e)) {
-            return Err(CoreError::Discovery(format!(
-                "{name} is not on the origin of the issuer"
-            )));
-        }
-    }
+    let issuer = https_or_local(&raw.issuer)
+        .ok_or_else(|| CoreError::Discovery("issuer is not an https address".into()))?;
+    let endpoint = |name: &str, address: String| {
+        // The parsed form is kept, so that the HTTP client reads the host that was checked.
+        https_or_local(&address)
+            .filter(|url| url.origin() == issuer.origin())
+            .map(String::from)
+            .ok_or_else(|| {
+                CoreError::Discovery(format!("{name} is not on the origin of the issuer"))
+            })
+    };
     Ok(Discovery {
+        authorization_endpoint: endpoint("authorization_endpoint", raw.authorization_endpoint)?,
+        token_endpoint: endpoint("token_endpoint", raw.token_endpoint)?,
+        jwks_uri: endpoint("jwks_uri", raw.jwks_uri)?,
+        revocation_endpoint: raw
+            .revocation_endpoint
+            .map(|address| endpoint("revocation_endpoint", address))
+            .transpose()?,
+        end_session_endpoint: raw
+            .end_session_endpoint
+            .map(|address| endpoint("end_session_endpoint", address))
+            .transpose()?,
         issuer: raw.issuer,
-        authorization_endpoint: raw.authorization_endpoint,
-        token_endpoint: raw.token_endpoint,
-        jwks_uri: raw.jwks_uri,
-        revocation_endpoint: raw.revocation_endpoint,
-        end_session_endpoint: raw.end_session_endpoint,
-    })
-}
-
-fn on_origin_of(issuer: &Url, endpoint: &str) -> bool {
-    Url::parse(endpoint).is_ok_and(|e| {
-        e.origin() == issuer.origin() && e.username().is_empty() && e.password().is_none()
     })
 }
 

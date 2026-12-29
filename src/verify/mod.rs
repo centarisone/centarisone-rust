@@ -9,7 +9,7 @@ mod token;
 
 pub use authz::{CheckError, Decision, Reason, Resource, check_permission};
 pub use claims::AccessClaims;
-pub use id_token::{IdClaims, IdTokenReason};
+pub use id_token::{IdClaims, IdTokenReason, Organization};
 pub use token::{RejectReason, Verifier, VerifyError};
 
 pub(crate) use id_token::check_id_token;

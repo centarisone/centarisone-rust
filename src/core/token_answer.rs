@@ -8,16 +8,22 @@ use super::{CoreError, HttpResponse, json_object};
 
 /// Why the token endpoint gave no tokens. Never holds the body of the answer.
 #[derive(Debug, Clone, Error)]
+#[non_exhaustive]
 pub enum TokenError {
     /// The code or refresh token is used, expired or revoked: the person signs in again.
     #[error("invalid_grant: the person must sign in again")]
     InvalidGrant,
     #[error("invalid_client: the client_id or the client secret is wrong")]
     InvalidClient,
-    /// CentarisOne cannot be reached, or answered with 429 or 5xx. The code or refresh token may
-    /// be used up; never send it again.
-    #[error("CentarisOne is not available: {0}")]
-    Unavailable(CoreError),
+    /// CentarisOne cannot be reached, or answered with 429 or 5xx.
+    #[error("CentarisOne is not available: {source}")]
+    Unavailable {
+        source: CoreError,
+        /// `false`: nothing is used up, and the call can be made again. `true`: the request with
+        /// the code or refresh token went out, which may have used it up. Never send it again;
+        /// the person signs in again.
+        request_sent: bool,
+    },
     #[error("unexpected answer (status {status}, OAuth error {})", oauth_error.unwrap_or("not given"))]
     Unexpected {
         status: u16,
@@ -27,18 +33,27 @@ pub enum TokenError {
 }
 
 /// A code outside this list is not shown, because an answer could put anything there.
-const OAUTH_ERRORS: [&str; 10] = [
+const OAUTH_ERRORS: [&str; 15] = [
     "access_denied",
+    "account_selection_required",
+    "consent_required",
+    "interaction_required",
     "invalid_client",
     "invalid_grant",
     "invalid_request",
     "invalid_scope",
     "invalid_target",
+    "login_required",
     "server_error",
     "temporarily_unavailable",
     "unauthorized_client",
     "unsupported_grant_type",
+    "unsupported_response_type",
 ];
+
+pub(crate) fn known_oauth_error(error: &str) -> Option<&'static str> {
+    OAUTH_ERRORS.into_iter().find(|known| *known == error)
+}
 
 #[derive(Deserialize)]
 pub(crate) struct TokenAnswer {
@@ -54,8 +69,28 @@ pub(crate) struct TokenAnswer {
 
 impl TokenAnswer {
     pub(crate) fn expires_in(&self) -> Option<i64> {
-        self.expires_in.as_i64()
+        self.expires_in.as_i64().filter(|secs| *secs >= 0)
     }
+}
+
+/// What became of a request that went out.
+pub(crate) fn sent(result: Result<HttpResponse, CoreError>) -> Result<HttpResponse, TokenError> {
+    result.map_err(|e| match e {
+        CoreError::AnswerTooLarge { status, .. } if !is_overloaded(status) => {
+            TokenError::Unexpected {
+                status,
+                oauth_error: None,
+            }
+        }
+        source => TokenError::Unavailable {
+            source,
+            request_sent: true,
+        },
+    })
+}
+
+fn is_overloaded(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
 }
 
 pub(crate) fn read_tokens(url: &str, resp: &HttpResponse) -> Result<TokenAnswer, TokenError> {
@@ -78,16 +113,18 @@ pub(crate) fn read_refusal(url: &str, resp: &HttpResponse) -> TokenError {
         error: String,
     }
 
-    let failed = CoreError::HttpStatus {
-        url: url.to_string(),
-        status: resp.status,
-    };
-    if failed.is_unavailable() {
-        return TokenError::Unavailable(failed);
+    if is_overloaded(resp.status) {
+        return TokenError::Unavailable {
+            source: CoreError::HttpStatus {
+                url: url.to_string(),
+                status: resp.status,
+            },
+            request_sent: true,
+        };
     }
     let oauth_error = json_object::<Refusal>(&resp.body)
         .ok()
-        .and_then(|r| OAUTH_ERRORS.into_iter().find(|known| *known == r.error));
+        .and_then(|r| known_oauth_error(&r.error));
     match oauth_error {
         Some("invalid_grant") if (400..500).contains(&resp.status) => TokenError::InvalidGrant,
         Some("invalid_client") if (400..500).contains(&resp.status) => TokenError::InvalidClient,
@@ -136,7 +173,7 @@ mod tests {
                 }
                 Err(TokenError::InvalidGrant) => "invalid_grant",
                 Err(TokenError::InvalidClient) => "invalid_client",
-                Err(TokenError::Unavailable(_)) => "unavailable",
+                Err(TokenError::Unavailable { .. }) => "unavailable",
                 Err(TokenError::Unexpected { .. }) => "unexpected",
             };
             assert_eq!(outcome, case.outcome, "case {:?}", case.name);

@@ -17,32 +17,49 @@ The behavior is the shared contract in [`contract/auth/`](contract/auth/README.m
 use centarisone::core::UreqFetch;
 use centarisone::web::{LoginAttempt, LoginOptions, WebClient, WebConfig, WebError};
 
+# fn put(_key: &str, _attempt: String) {}
+# fn peek(_key: &str) -> Option<String> { None }
+# fn take(_key: &str) -> Option<String> { None }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let (code, state, iss) = ("", "", None);
-// Once, at start-up. It reads the issuer's discovery document.
+# let (state, iss, code, error) = ("", None, None::<&str>, None::<&str>);
+# let (new_random_key, key_from_cookie) = ("", "");
+// Once, at start-up. No request goes out, so it works while CentarisOne is down.
 let client = WebClient::new(
-    WebConfig {
-        issuer: "https://auth.example.com".into(),
-        client_id: std::env::var("CENTARISONE_CLIENT_ID")?,
-        client_secret: std::env::var("CENTARISONE_CLIENT_SECRET")?,
-        redirect_uri: "https://app.example.com/callback".into(),
-        project_number: "1234567890123456".into(),
-    },
-    UreqFetch,
+    WebConfig::new(
+        "https://auth.example.com",
+        std::env::var("CENTARISONE_CLIENT_ID")?,
+        std::env::var("CENTARISONE_CLIENT_SECRET")?,
+        "https://app.example.com/callback",
+        "1234567890123456", // the project number
+    ),
+    UreqFetch::default(),
 )?;
 
-// Start: store the attempt for this browser, then redirect to `attempt.authorize_url`.
+// Start: tie the attempt to this browser, then redirect to `attempt.authorize_url`.
 let attempt = client.begin_login(&LoginOptions::default())?;
-let stored = serde_json::to_string(&attempt)?;
+put(new_random_key, serde_json::to_string(&attempt)?);
+let cookie = format!(
+    "sign_in={new_random_key}; Path=/callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
+);
 
-// Callback, in another request: `code`, `state` and `iss` come from the address.
+// Callback, in another request: the key comes from the cookie, the rest from the address.
+let Some(stored) = peek(key_from_cookie) else { return Ok(()) }; // start again
 let attempt: LoginAttempt = serde_json::from_str(&stored)?;
-match client.exchange_code(&attempt, code, state, iss) {
-    Ok(signed_in) => println!("signed in: {}", signed_in.id_claims.sub),
-    Err(WebError::InvalidGrant | WebError::StateMismatch) => println!("start again"),
-    Err(WebError::Unavailable(e)) => println!("try later: {e}"),
-    Err(e) => return Err(e.into()),
+client.check_callback(&attempt, state, iss)?; // on an error: ignore the callback
+// Take the attempt out of the store in one step: a callback that comes twice finds none.
+if take(key_from_cookie).is_none() {
+    return Ok(());
 }
+if let Some(error) = error {
+    println!("the sign-in was refused: {error}");
+    return Ok(());
+}
+match client.exchange_code(&attempt, code.unwrap_or_default(), state, iss) {
+    Ok(signed_in) => println!("new session ID for {}", signed_in.id_claims.sub),
+    Err(WebError::Unavailable { request_sent: false, .. }) => println!("503: try again"),
+    Err(e) => println!("start the sign-in again: {e}"),
+}
+# let _ = cookie;
 # Ok(())
 # }
 ```
@@ -53,9 +70,18 @@ After sign-in: `refresh`, `revoke`, `sign_out_url`, and `client_credentials` for
 
 The SDK stores nothing and sets no cookie.
 
-- **Keep the attempt** until the callback, where only this browser's session reaches it, and delete it when the callback comes. It serializes with serde, and its fields are public. It holds secrets.
+- **Tie the attempt to the browser that started it**: store it under a random key, and put that key in a cookie that is `HttpOnly`, `Secure` and `SameSite=Lax`. Finding it by the `state` of the callback alone is not enough: then a link from somebody else signs the person in to that somebody's account. The attempt serializes with serde, and it holds secrets.
+- **Take the attempt out of the store in one step**, after `check_callback` and before `exchange_code`. A browser can send a callback twice, and sending its code a second time would end the sign-in.
+- **Give the browser a new session ID** after the sign-in.
 - **Store the tokens** on the server, encrypted. Never send the refresh token to the browser.
-- **Let one refresh run at a time for each sign-in**, and store the new refresh token before anything else. Using an old one again ends the whole sign-in. When `refresh` fails after the token was sent, the person may have to sign in again; `InvalidGrant` always means that.
+- **Let one refresh run at a time for each sign-in**, and store the new refresh token before anything else. Using an old one again ends the whole sign-in.
+
+### When CentarisOne cannot be reached
+
+`WebError::Unavailable` has `request_sent`. The desktop client has the same in `PkceError::Token(TokenError::Unavailable { .. })`.
+
+- `false`: the code or refresh token did not go out. Nothing is used up; make the same call again. After a failure the SDK waits one second before it asks again. The attempt is out of the store by then, so keep it in the handler, or put it back for the next request.
+- `true`: it went out and may be used up. Never send it again; the person signs in again.
 
 ### Async applications
 
@@ -69,30 +95,39 @@ let signed_in = tokio::task::spawn_blocking(move || {
 .await??;
 ```
 
-- Make the client in `spawn_blocking` too: `new` sends a request.
-- axum drops a handler when the browser disconnects. A refresh that already went out still uses up the old token, so refresh **and store the result** in one `tokio::spawn` task, and let the handler wait for that task.
+- `begin_login`, `exchange_code`, `refresh`, `revoke`, `sign_out_url`, `client_credentials`, `verify_access_token` and `check_permission` can send a request. `new` and `check_callback` never do.
+- axum drops a handler when the browser disconnects. A refresh that already went out still uses up the old token, so refresh **and store the result** in one `tokio::spawn` task, and let the handler wait for that task. Storing the new refresh token must not be cancelled.
 
 ## Desktop application
 
 ```rust,no_run
 use std::time::Duration;
 use centarisone::core::UreqFetch;
-use centarisone::pkce::{PkceClient, bind_loopback, wait_for_redirect};
+use centarisone::pkce::{LoopbackError, PkceClient, bind_loopback, wait_for_redirect};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-let client = PkceClient::new("https://auth.example.com", "my-client-id", UreqFetch)?;
+let client = PkceClient::new("https://auth.example.com", "my-client-id", UreqFetch::default())?;
 let (listener, redirect_uri) = bind_loopback("/callback")?; // always 127.0.0.1
-let attempt = client.begin_login(&redirect_uri, &["openid", "email"])?;
+let attempt = client.begin_login(&redirect_uri, None)?; // the default scopes
 
 // Open `attempt.authorize_url` in the browser, then:
-let redirected = wait_for_redirect(&listener, Duration::from_secs(120))?;
-let (tokens, claims) = client.exchange_redirect(&attempt, &redirected)?;
-println!("signed in: {}, for {} s", claims.sub, tokens.expires_in);
+let back = match wait_for_redirect(&listener, &attempt, Duration::from_secs(120)) {
+    Err(LoopbackError::Refused { oauth_error }) => {
+        println!("the sign-in was refused: {oauth_error:?}");
+        return Ok(());
+    }
+    other => other?,
+};
+let (tokens, claims) =
+    client.exchange_code(&attempt, &back.code, &back.state, back.iss.as_deref())?;
+println!("signed in: {}, for {:?} s", claims.sub, tokens.expires_in);
 # Ok(())
 # }
 ```
 
-Keep the tokens in the credential store of the operating system: implement `TokenStore` on it. The `InMemoryTokenStore` that comes with the SDK is gone after a restart. An application with its own listener fills a `Redirected` itself, with `iss` when the redirect has it.
+`wait_for_redirect` answers 404 to everything that is not the callback of this attempt and goes on waiting until the time is over. An application with its own listener does the same, calls `check_callback` for a callback with `error`, and gives `code`, `state` and `iss` to `exchange_code`.
+
+Keep the tokens in the credential store of the operating system: implement `TokenStore` on it. The `InMemoryTokenStore` that comes with the SDK is gone after a restart. Its calls return a `Result`, so that a locked keychain is not taken for a signed-out person.
 
 ## API
 
@@ -103,24 +138,27 @@ use centarisone::verify::{Resource, Verifier, VerifyError, check_permission};
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let bearer_token = "";
 let issuer = "https://auth.example.com";
-// Once, at start-up. The second argument is your project number.
-let verifier = Verifier::new(issuer, "1234567890123456", UreqFetch)?;
+let http = UreqFetch::default();
+// Once, at start-up. The second argument is your project number. No request goes out.
+let verifier = Verifier::new(issuer, "1234567890123456", http.clone())?;
 
 match verifier.verify_access_token(bearer_token) {
     Ok(claims) => println!("{} may enter", claims.sub),
     Err(VerifyError::Rejected(reason)) => println!("answer 401: {reason}"),
-    Err(VerifyError::Core(e)) => println!("the keys cannot be read, answer 503: {e}"),
+    Err(e) => println!("CentarisOne cannot be reached, answer 503: {e}"),
 }
 
 // For a decision that needs conditions or a policy:
-let outlet = Resource { kind: "outlet", id: "o1", attributes: serde_json::json!({}) };
-let decision = check_permission(
-    &UreqFetch, issuer, bearer_token, "stock.update", outlet, serde_json::json!({}),
-)?;
+let outlet = Resource::new("outlet", "o1");
+let decision =
+    check_permission(&http, issuer, bearer_token, "stock.update", Some(&outlet), None)?;
 println!("allowed: {}", decision.allowed);
 # Ok(())
 # }
 ```
+
+- **Answer 503, not 401, when the keys cannot be read.** The token may be good, and a 401 makes the caller throw it away.
+- **`roles` and `permissions` in the claims** are the grants without a condition, in the organization `org_id`, as they were when the token was issued. They never see a deny policy or a conditional grant: a permission that a policy takes away is still in the list. A project that uses conditions or policies asks `check_permission`.
 
 ## Features
 
@@ -128,8 +166,15 @@ Both are on by default.
 
 | Feature | Gives |
 | --- | --- |
-| `ureq-fetch` | `UreqFetch`, a blocking HTTP client: 10 seconds for a request, 1 MiB for an answer, no redirect, no retry, no proxy, and the public certificate authorities only |
+| `ureq-fetch` | `UreqFetch`, a blocking HTTP client |
 | `token-store` | `TokenStore` and `InMemoryTokenStore` for the desktop client |
+
+### The HTTP client
+
+- `UreqFetch::default()` allows 10 seconds for a whole request, `UreqFetch::with_timeout` another time. The limit covers DNS, the connection, TLS and the answer.
+- It reads at most 1 MiB of an answer, follows no redirect, sends nothing twice and trusts the public certificate authorities only.
+- It ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`: a proxy from the environment would carry codes and tokens. An application that needs a proxy brings its own client.
+- Each request runs on a thread of its own. A call that ran out of time leaves that thread to end by itself.
 
 To use another HTTP client, turn `ureq-fetch` off and implement `HttpFetch`, and `HttpFetchBasic` for the web client. Its documentation lists what the implementation must hold to: above all no redirect and no retry.
 
@@ -137,11 +182,16 @@ To use another HTTP client, turn `ureq-fetch` off and implement `HttpFetch`, and
 
 Change the dependency and the path: `centarisone_core` is `centarisone::core`, `centarisone_verify` is `centarisone::verify`, `centarisone_pkce` is `centarisone::pkce`. What else changed:
 
-- `PkceClient` takes only an `https` issuer; `http` only for `127.0.0.1`, `[::1]` and `localhost`.
-- An ID token is also checked for type, issuer, audience, expiry and subject.
-- `Verifier` returns `VerifyError::Core`, not `Rejected(Signature)`, when the keys cannot be read.
-- `PkceClient` returns `PkceError::Token` when the token endpoint refuses or cannot be reached.
-- `Redirected` has `iss`, `Discovery` has two optional endpoints, and some error enums have new variants.
+- The issuer is `https`; `http` only for `127.0.0.1`, `[::1]` and `localhost`. An empty audience or `client_id` is refused.
+- `PkceClient::new` and `Verifier::new` send no request. Discovery is read on first use and kept for an hour.
+- `begin_login` takes `Option<&[&str]>`: `None` is `openid email profile offline_access`, and an own list must hold `openid`.
+- `exchange_code` takes the `iss` of the callback, which is required, and also returns the claims of the ID token. The ID token is also checked for type, issuer, audience, times and subject.
+- `wait_for_redirect` takes the attempt. `LoginAttempt` names its issuer and `client_id`.
+- `PkceClient` returns `PkceError::Token` when the token endpoint refuses or cannot be reached. `TokenSet::expires_in` is optional.
+- `TokenStore` returns `Result`.
+- `Verifier` returns `VerifyError::Core`, not `Rejected(Signature)`, when the keys cannot be read. There are two more checks: `NotYetValid`, and required claims that are empty.
+- `check_permission` takes `Option`s for `resource` and `context`.
+- `UreqFetch` is made with `default()` or `with_timeout()`. `HttpResponse`, `Resource` and the web configuration are made with `new`, and enums and results are `#[non_exhaustive]`.
 
 ## Development
 

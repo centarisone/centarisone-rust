@@ -2,6 +2,7 @@ use centarisone::core::{MAX_ANSWER_BYTES, UreqFetch};
 use centarisone::verify::{IdTokenReason, RejectReason};
 use centarisone::web::{LoginAttempt, LoginOptions, SignIn, WebClient, WebError};
 use serde_json::json;
+use std::time::Duration;
 
 use crate::issuer::*;
 
@@ -98,9 +99,25 @@ fn no_request_goes_out_for_a_callback_that_is_not_ours() {
         let got = client.exchange_code(&attempt, &back.code, state, good);
         assert!(matches!(got, Err(WebError::StateMismatch)));
     }
-    for iss in ["", "https://evil.example.com", &two_slashes] {
-        let got = client.exchange_code(&attempt, &back.code, &back.state, Some(iss));
+    let evil = Some("https://evil.example.com");
+    for iss in [None, Some(""), evil, Some(&*two_slashes)] {
+        let got = client.exchange_code(&attempt, &back.code, &back.state, iss);
         assert!(matches!(got, Err(WebError::IssuerMismatch)));
+        let got = client.check_callback(&attempt, &back.state, iss);
+        assert!(matches!(got, Err(WebError::IssuerMismatch)));
+    }
+    let got = client.check_callback(&attempt, "another", good);
+    assert!(matches!(got, Err(WebError::StateMismatch)));
+    assert!(client.check_callback(&attempt, &back.state, good).is_ok());
+    let changes: [fn(&mut LoginAttempt); 2] = [
+        |a| a.issuer = "https://evil.example.com".into(),
+        |a| a.client_id = "another".into(),
+    ];
+    for change in changes {
+        let mut other = attempt.clone();
+        change(&mut other);
+        let got = client.exchange_code(&other, &back.code, &back.state, good);
+        assert!(matches!(got, Err(WebError::AttemptMismatch)));
     }
     let got = client.exchange_code(&attempt, "", &back.state, good);
     assert!(matches!(got, Err(WebError::InvalidArgument(_))));
@@ -112,10 +129,8 @@ fn no_request_goes_out_for_a_callback_that_is_not_ours() {
         client.revoke(""),
         Err(WebError::InvalidArgument(_))
     ));
-    let no_state = LoginAttempt {
-        state: String::new(),
-        ..attempt.clone()
-    };
+    let mut no_state = attempt.clone();
+    no_state.state.clear();
     let got = client.exchange_code(&no_state, &back.code, "", good);
     assert!(matches!(got, Err(WebError::StateMismatch)));
 
@@ -129,7 +144,7 @@ fn one_slash_at_the_end_of_the_issuer_makes_no_difference() {
     let issuer = FakeIssuer::start();
     let mut config = issuer.config();
     config.issuer += "/";
-    let client = WebClient::new(config, UreqFetch).unwrap();
+    let client = WebClient::new(config, UreqFetch::default()).unwrap();
     for iss in [issuer.url().to_string(), format!("{}/", issuer.url())] {
         let attempt = start(&client);
         let back = issuer.browser(&attempt.authorize_url);
@@ -181,23 +196,21 @@ fn no_request_goes_out_for_wrong_options_or_a_wrong_configuration() {
     let issuer = FakeIssuer::start();
     let mut config = issuer.config();
     config.client_secret.clear();
-    let got = WebClient::new(config, UreqFetch);
+    let got = WebClient::new(config, UreqFetch::default());
     assert!(matches!(got, Err(WebError::InvalidConfig(_))));
     assert!(issuer.seen(DISCOVERY).is_empty());
 
     let client = issuer.web_client();
-    let options = LoginOptions {
-        organization_number: Some("123".into()),
-        ..LoginOptions::default()
-    };
+    let mut options = LoginOptions::default();
+    options.organization_number = Some("123".into());
     let got = client.begin_login(&options);
     assert!(matches!(got, Err(WebError::InvalidArgument(_))));
-    let options = LoginOptions {
-        scopes: Some(vec![]),
-        ..LoginOptions::default()
-    };
+    let mut options = LoginOptions::default();
+    options.scopes = Some(vec![]);
     let got = client.begin_login(&options);
     assert!(matches!(got, Err(WebError::InvalidArgument(_))));
+    assert!(issuer.seen(DISCOVERY).is_empty());
+    start(&client);
     start(&client);
     assert_eq!(issuer.seen(DISCOVERY).len(), 1);
     assert!(issuer.seen(TOKEN).is_empty());
@@ -290,7 +303,15 @@ type Failure = (Reply, fn(&WebError) -> bool);
 #[test]
 fn a_code_or_refresh_token_is_sent_once_whatever_the_answer() {
     let elsewhere = FakeIssuer::start();
-    let unavailable = |e: &WebError| matches!(e, WebError::Unavailable(_));
+    let unavailable = |e: &WebError| {
+        matches!(
+            e,
+            WebError::Unavailable {
+                request_sent: true,
+                ..
+            }
+        )
+    };
     let answers: [Failure; 10] = [
         (Reply::HangUp, unavailable),
         (Reply::Answer(500, "x".into()), unavailable),
@@ -316,7 +337,7 @@ fn a_code_or_refresh_token_is_sent_once_whatever_the_answer() {
             matches!(e, WebError::Unexpected { status: 308, .. })
         }),
         (Reply::Answer(200, "x".repeat(MAX_ANSWER_BYTES + 1)), |e| {
-            matches!(e, WebError::Core(_))
+            matches!(e, WebError::Unexpected { status: 200, .. })
         }),
     ];
     for (at, (reply, expected)) in answers.into_iter().enumerate() {
@@ -346,15 +367,25 @@ fn a_used_code_and_a_wrong_secret_are_told_apart() {
     let client = issuer.web_client();
     let attempt = start(&client);
     let back = issuer.browser(&attempt.authorize_url);
-    let exchange = || client.exchange_code(&attempt, &back.code, &back.state, None);
+    let exchange = || client.exchange_code(&attempt, &back.code, &back.state, Some(&back.iss));
     exchange().unwrap();
     assert!(matches!(exchange(), Err(WebError::InvalidGrant)));
 
     let mut config = issuer.config();
     config.client_secret = "wrong".into();
-    let wrong = WebClient::new(config, UreqFetch).unwrap();
+    let wrong = WebClient::new(config, UreqFetch::default()).unwrap();
     let got = wrong.client_credentials();
     assert!(matches!(got, Err(WebError::InvalidClient)));
+}
+
+fn before_sending(e: &WebError) -> bool {
+    matches!(
+        e,
+        WebError::Unavailable {
+            request_sent: false,
+            ..
+        }
+    )
 }
 
 #[test]
@@ -362,28 +393,57 @@ fn a_code_is_not_spent_when_the_keys_cannot_be_read() {
     let issuer = FakeIssuer::start();
     let client = issuer.web_client();
     issuer.reply(KEYS, Reply::Answer(503, String::new()));
-    let got = sign_in(&issuer, &client);
-    assert!(matches!(got, Err(WebError::Unavailable(_))));
-    assert!(matches!(client.refresh("r"), Err(WebError::Unavailable(_))));
+    let attempt = start(&client);
+    let back = issuer.browser(&attempt.authorize_url);
+    let exchange = || client.exchange_code(&attempt, &back.code, &back.state, Some(&back.iss));
+    assert!(before_sending(&exchange().unwrap_err()));
+    assert!(before_sending(&client.refresh("r").unwrap_err()));
     assert!(issuer.seen(TOKEN).is_empty());
+
+    issuer.answer_again(KEYS);
+    std::thread::sleep(Duration::from_millis(1100));
+    exchange().unwrap();
+}
+
+#[test]
+fn keys_that_fail_after_the_code_went_out_are_told_apart() {
+    let issuer = FakeIssuer::start();
+    let client = issuer.web_client();
+    let key = json!({"kid": "old", "kty": "RSA", "n": public_modulus(), "e": "AQAB"});
+    issuer.reply(KEYS, Reply::Answer(200, json!({"keys": [key]}).to_string()));
+    issuer.reply(TOKEN, Reply::Answer(503, String::new()));
+    assert!(client.refresh("r").is_err());
+    issuer.answer_again(TOKEN);
+    issuer.reply(KEYS, Reply::Answer(503, String::new()));
+    assert!(matches!(
+        sign_in(&issuer, &client),
+        Err(WebError::Unavailable {
+            request_sent: true,
+            ..
+        })
+    ));
 }
 
 #[test]
 fn nothing_answers_at_the_issuer() {
     let mut config = FakeIssuer::start().config();
     config.issuer = "http://127.0.0.1:1".into();
-    let got = WebClient::new(config, UreqFetch);
-    assert!(matches!(got, Err(WebError::Unavailable(_))));
+    let client = WebClient::new(config, UreqFetch::default()).unwrap();
+    let got = client.begin_login(&LoginOptions::default());
+    assert!(before_sending(&got.unwrap_err()));
 }
 
 #[test]
 fn a_discovery_document_of_another_issuer_or_behind_a_redirect_is_refused() {
     let issuer = FakeIssuer::start();
     let other = FakeIssuer::start();
+    let begin = || {
+        let client = issuer.web_client();
+        client.begin_login(&LoginOptions::default())
+    };
     let moved = format!("{}{DISCOVERY}", other.url());
     issuer.reply(DISCOVERY, Reply::Redirect(302, moved));
-    let got = WebClient::new(issuer.config(), UreqFetch);
-    assert!(matches!(got, Err(WebError::Core(_))));
+    assert!(before_sending(&begin().unwrap_err()));
     assert!(other.seen(DISCOVERY).is_empty());
 
     let document = json!({
@@ -393,8 +453,22 @@ fn a_discovery_document_of_another_issuer_or_behind_a_redirect_is_refused() {
         "jwks_uri": "https://evil.example.com/k",
     });
     issuer.reply(DISCOVERY, Reply::Answer(200, document.to_string()));
-    let got = WebClient::new(issuer.config(), UreqFetch);
-    assert!(matches!(got, Err(WebError::Core(_))));
+    assert!(matches!(begin(), Err(WebError::Core(_))));
+}
+
+#[test]
+fn a_refresh_that_brings_no_new_refresh_token_is_unexpected() {
+    let issuer = FakeIssuer::start();
+    let client = issuer.web_client();
+    for token in [json!("old"), json!(""), json!(null)] {
+        let body = json!({
+            "access_token": issuer.access_token(PERSON), "token_type": "Bearer",
+            "refresh_token": token,
+        });
+        issuer.reply(TOKEN, Reply::Answer(200, body.to_string()));
+        let got = client.refresh("old");
+        assert!(matches!(got, Err(WebError::Unexpected { status: 200, .. })));
+    }
 }
 
 #[test]

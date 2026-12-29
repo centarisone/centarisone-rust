@@ -18,12 +18,13 @@ The quality bar of `centarisone-rust`, enforced by CI on every PR.
 
 ## Token checks (`verify`)
 
-- A token with an unknown `kid`, a past `exp`, a wrong `iss` or `aud`, or a signature that does not verify is refused. The keys are read again on an unknown `kid`.
-- The only request during a check is for the keys, which are cached with a bounded TTL.
+- A token with an unknown `kid`, a past `exp`, a wrong `iss` or `aud`, or a signature that does not verify is refused. The keys are read again on an unknown `kid`, at most once in 10 seconds for all of them.
+- The only requests during a check are for the keys and, to find them, the discovery document. Both are cached with a bounded TTL.
 
 ## Requests (`core`)
 
-- Every request has a time limit, every answer a size limit. No redirect is followed. No code or refresh token is sent twice.
+- Making a client sends no request. The issuer is `https`, but for the three local hosts.
+- Every request has a time limit that covers TLS, every answer a size limit. No redirect is followed. No code or refresh token is sent twice.
 
 ## Exceptions
 

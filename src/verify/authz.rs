@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::core::{CoreError, HttpFetch, json_object};
+use crate::core::{CoreError, HttpFetch, issuer_base, json_object};
 
 /// `reason` the response gives for an allow/deny decision (`contract/auth/verify/authz-check.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Reason {
     Role,
     Policy,
@@ -16,17 +17,22 @@ pub enum Reason {
     NoGrant,
 }
 
+/// A denial is a `Decision` too: read `allowed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
 pub struct Decision {
     pub allowed: bool,
     pub reason: Reason,
-    /// The role key or policy name, when `reason` is `role` or `policy`.
+    /// The role key or policy name, when `reason` is `role`, `policy` or `denied_by_policy`.
+    /// For a log or a message; it can be absent.
     pub by: Option<String>,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
+#[non_exhaustive]
 pub enum CheckError {
-    /// HTTP 401: the bearer token is invalid or expired.
+    /// HTTP 401, or a token that cannot be sent: it is empty or not visible ASCII.
     #[error("the access token is invalid or expired")]
     Unauthorized,
     /// HTTP 403: no organization selected, or access to it has ended.
@@ -40,11 +46,28 @@ pub enum CheckError {
     Core(#[from] CoreError),
 }
 
-/// Resource attributes a product passes through untouched; `authz/check` interprets them.
+/// The thing that the permission is about.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Resource<'a> {
     pub kind: &'a str,
     pub id: &'a str,
-    pub attributes: serde_json::Value,
+    /// Passed through untouched; the policies of the project read them.
+    pub attributes: Value,
+}
+
+impl<'a> Resource<'a> {
+    pub fn new(kind: &'a str, id: &'a str) -> Self {
+        Self::with_attributes(kind, id, Value::Object(Map::new()))
+    }
+
+    pub fn with_attributes(kind: &'a str, id: &'a str, attributes: Value) -> Self {
+        Self {
+            kind,
+            id,
+            attributes,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,62 +75,71 @@ struct DataEnvelope {
     allowed: bool,
     reason: Reason,
     #[serde(default)]
-    by: Option<String>,
+    by: Value,
 }
 
 #[derive(Deserialize)]
 struct ResponseEnvelope {
+    r#type: String,
+    code: String,
     data: Map<String, Value>,
 }
 
-/// POSTs to `<issuer_url>/api/v1/authz/check`. `issuer_url` has no trailing slash requirement.
+/// POSTs to `<issuer_url>/api/v1/authz/check`. Leave out `resource` and `context` when the
+/// permission needs none.
 pub fn check_permission(
     http: &impl HttpFetch,
     issuer_url: &str,
     access_token: &str,
     permission: &str,
-    resource: Resource<'_>,
-    context: serde_json::Value,
+    resource: Option<&Resource<'_>>,
+    context: Option<&Value>,
 ) -> Result<Decision, CheckError> {
-    let body = serde_json::json!({
-        "permission": permission,
-        "resource": {
+    let url = format!("{}/api/v1/authz/check", issuer_base(issuer_url)?);
+    if access_token.is_empty() || !access_token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CheckError::Unauthorized);
+    }
+    let mut body = serde_json::json!({ "permission": permission });
+    if let Some(resource) = resource {
+        body["resource"] = serde_json::json!({
             "type": resource.kind,
             "id": resource.id,
             "attributes": resource.attributes,
-        },
-        "context": context,
-    })
-    .to_string();
-
-    let url = format!("{}/api/v1/authz/check", issuer_url.trim_end_matches('/'));
-    let resp = http.post_json_bearer(&url, access_token, &body)?;
+        });
+    }
+    if let Some(context) = context {
+        body["context"] = context.clone();
+    }
+    let resp = http.post_json_bearer(&url, access_token, &body.to_string())?;
     decode_response(resp.status, &resp.body)
 }
 
 fn decode_response(status: u16, body: &str) -> Result<Decision, CheckError> {
-    match status {
-        401 => Err(CheckError::Unauthorized),
-        403 => Err(CheckError::Forbidden),
-        200 => {
-            // Through a map, because serde reads a struct from a JSON list too.
-            let data: DataEnvelope = json_object::<ResponseEnvelope>(body)
-                .and_then(|envelope| serde_json::from_value(Value::Object(envelope.data)))
-                .map_err(|_| CheckError::Unexpected {
-                    status,
-                    detail: "the body is not a decision".into(),
-                })?;
-            Ok(Decision {
-                allowed: data.allowed,
-                reason: data.reason,
-                by: data.by,
-            })
-        }
-        other => Err(CheckError::Unexpected {
-            status: other,
-            detail: "non-decision status".into(),
-        }),
+    let detail = match status {
+        401 => return Err(CheckError::Unauthorized),
+        403 => return Err(CheckError::Forbidden),
+        200 => "the body is not a decision",
+        _ => "non-decision status",
+    };
+    let decision = (status == 200).then(|| read_decision(body)).flatten();
+    decision.ok_or_else(|| CheckError::Unexpected {
+        status,
+        detail: detail.into(),
+    })
+}
+
+fn read_decision(body: &str) -> Option<Decision> {
+    let envelope: ResponseEnvelope = json_object(body).ok()?;
+    if envelope.r#type != "success" || envelope.code != "success" {
+        return None;
     }
+    let data: DataEnvelope = serde_json::from_value(Value::Object(envelope.data)).ok()?;
+    let allows = matches!(data.reason, Reason::Role | Reason::Policy);
+    (data.allowed == allows).then(|| Decision {
+        allowed: allows,
+        reason: data.reason,
+        by: data.by.as_str().map(str::to_string),
+    })
 }
 
 #[cfg(test)]
@@ -196,8 +228,21 @@ mod tests {
             "[true,\"role\"]",
             "null",
         ] {
-            let got = decode_response(200, &format!(r#"{{"data":{data}}}"#));
+            let got = decode_response(
+                200,
+                &format!(r#"{{"type":"success","code":"success","data":{data}}}"#),
+            );
             assert!(matches!(got, Err(CheckError::Unexpected { .. })), "{data}");
+        }
+    }
+
+    #[test]
+    fn type_and_code_must_both_be_success() {
+        for (kind, code) in [("api_error", "success"), ("success", "internal")] {
+            let data = r#"{"allowed":true,"reason":"role"}"#;
+            let body = format!(r#"{{"type":"{kind}","code":"{code}","data":{data}}}"#);
+            let got = decode_response(200, &body);
+            assert!(matches!(got, Err(CheckError::Unexpected { .. })), "{body}");
         }
     }
 }

@@ -89,7 +89,88 @@ fn main() -> Res<()> {
     wrong_aud_claims["aud"] = json!("proj_99_a_different_project");
     let wrong_aud_token = sign(&at_header, &wrong_aud_claims)?;
 
-    let fixture = json!({
+    type Change = fn(&mut Value);
+    let changes: [(&str, &str, Change); 19] = [
+        ("no_issuer", "wrong_issuer", |c| c["iss"] = Value::Null),
+        ("no_audience", "wrong_audience", |c| c["aud"] = Value::Null),
+        ("audience_as_a_list", "wrong_audience", |c| {
+            c["aud"] = json!([AUDIENCE])
+        }),
+        ("no_expiry", "expired", |c| c["exp"] = Value::Null),
+        ("expires_now", "expired", |c| c["exp"] = json!(NOW)),
+        ("expiry_as_text", "expired", |c| {
+            c["exp"] = json!("1800000900")
+        }),
+        ("not_yet_valid", "not_yet_valid", |c| {
+            c["nbf"] = json!(NOW + 1)
+        }),
+        ("not_before_as_text", "not_yet_valid", |c| {
+            c["nbf"] = json!("1800000000")
+        }),
+        ("no_subject", "malformed_claims", |c| c["sub"] = Value::Null),
+        ("empty_subject", "malformed_claims", |c| {
+            c["sub"] = json!("")
+        }),
+        ("no_client", "malformed_claims", |c| {
+            c["client_id"] = Value::Null
+        }),
+        ("no_token_id", "malformed_claims", |c| {
+            c["jti"] = Value::Null
+        }),
+        ("no_scope", "malformed_claims", |c| c["scope"] = Value::Null),
+        ("no_session", "malformed_claims", |c| c["sid"] = Value::Null),
+        ("no_issued_at", "malformed_claims", |c| {
+            c["iat"] = Value::Null
+        }),
+        ("email_as_number", "malformed_claims", |c| {
+            c["email"] = json!(1)
+        }),
+        ("roles_as_text", "malformed_claims", |c| {
+            c["roles"] = json!("admin")
+        }),
+        ("role_as_number", "malformed_claims", |c| {
+            c["roles"] = json!([1])
+        }),
+        ("wrong_issuer_and_expired", "wrong_issuer", |c| {
+            c["iss"] = json!("https://not-auth.example.com");
+            c["exp"] = json!(NOW - 1);
+        }),
+    ];
+    let accepted: [(&str, Change); 3] = [
+        ("valid_from_now", |c| c["nbf"] = json!(NOW)),
+        ("service_account", |c| {
+            for claim in ["email", "name", "org_id"] {
+                c[claim] = Value::Null;
+            }
+            c["sub"] = c["client_id"].clone();
+            c["sid"] = json!("");
+        }),
+        ("no_roles_or_permissions", |c| {
+            c["roles"] = Value::Null;
+            c["permissions"] = Value::Null;
+        }),
+    ];
+    // A change to null takes the claim out.
+    let changed = |change: Change| {
+        let mut claims = base_claims.clone();
+        change(&mut claims);
+        if let Some(claims) = claims.as_object_mut() {
+            claims.retain(|_, v| !v.is_null());
+        }
+        claims
+    };
+    let mut more = vec![];
+    for (name, change) in accepted {
+        let claims = changed(change);
+        let token = sign(&at_header, &claims)?;
+        more.push(json!({"name": name, "token": token, "outcome": "ok", "claims": claims}));
+    }
+    for (name, reason, change) in changes {
+        let token = sign(&at_header, &changed(change))?;
+        more.push(json!({"name": name, "token": token, "outcome": "rejected", "reason": reason}));
+    }
+
+    let mut fixture = json!({
         "configured_issuer": ISSUER,
         "configured_audience": AUDIENCE,
         "now": NOW,
@@ -103,6 +184,10 @@ fn main() -> Res<()> {
             { "name": "wrong_audience_different_project", "token": wrong_aud_token, "outcome": "rejected", "reason": "wrong_audience" }
         ]
     });
+
+    if let Some(cases) = fixture["cases"].as_array_mut() {
+        cases.extend(more);
+    }
 
     let out = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("contract/auth/verify/testcases/access-token.json");
