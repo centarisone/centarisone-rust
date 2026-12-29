@@ -225,7 +225,9 @@ mod with_ureq {
                     let _ = done.send(answer);
                 })
                 .map_err(|e| not_sent(e.kind().to_string()))?;
-            wait.recv_timeout(self.limit).unwrap_or_else(|e| {
+            // ureq's own limit first: it knows whether the request went out.
+            let limit = self.limit + Duration::from_millis(100);
+            wait.recv_timeout(limit).unwrap_or_else(|e| {
                 Err(failed(
                     url,
                     match e {
@@ -441,6 +443,34 @@ mod tests {
         for url in ["http://127.0.0.1:1/", &no_host] {
             let result = http.post_form(url, &[("code", "c")]);
             assert!(matches!(result, Err(CoreError::NotSent { .. })), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_broken_connection_after_the_request_may_have_sent_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // A second try would now be refused.
+            drop(listener);
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+        });
+        let result = UreqFetch::default().post_form(&url, &[("code", "c")]);
+        assert!(matches!(result, Err(CoreError::Fetch { .. })), "{result:?}");
+    }
+
+    #[test]
+    fn a_silent_server_sent_nothing_only_before_the_handshake_ends() {
+        for (scheme, sent) in [("https", false), ("http", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("{scheme}://{}/", listener.local_addr().unwrap());
+            let http = UreqFetch::with_timeout(Duration::from_millis(200));
+            for _ in 0..5 {
+                let result = http.post_form(&url, &[("code", "c")]);
+                let may_be_sent = matches!(result, Err(CoreError::Fetch { .. }));
+                assert_eq!(may_be_sent, sent, "{result:?}");
+            }
         }
     }
 
