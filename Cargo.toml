@@ -1,0 +1,40 @@
+[package]
+name = "centarisone"
+version = "0.1.0"
+description = "CentarisOne SDK: sign-in for web and desktop applications, token checks and permission checks."
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/centarisone/centarisone-rust"
+publish = false
+
+[features]
+default = ["ureq-fetch", "token-store"]
+# A blocking HTTP client, for an application that does not bring its own.
+ureq-fetch = ["dep:ureq"]
+# The `TokenStore` trait of the desktop client, with a store in memory.
+token-store = []
+
+[dependencies]
+base64 = "0.22"
+jsonwebtoken = { version = "9", default-features = false }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+ureq = { version = "2", optional = true }
+url = "2"
+
+[dev-dependencies]
+rand_chacha = "0.10"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"

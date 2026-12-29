@@ -1,0 +1,164 @@
+//! What a token endpoint answered. Contract: `contract/auth/pkce/web-client.md`.
+
+use serde::Deserialize;
+use serde_json::Value;
+use thiserror::Error;
+
+use super::{CoreError, HttpResponse, json_object};
+
+/// Why the token endpoint gave no tokens. Never holds the body of the answer.
+#[derive(Debug, Clone, Error)]
+pub enum TokenError {
+    /// The code or refresh token is used, expired or revoked: the person signs in again.
+    #[error("invalid_grant: the person must sign in again")]
+    InvalidGrant,
+    #[error("invalid_client: the client_id or the client secret is wrong")]
+    InvalidClient,
+    /// CentarisOne cannot be reached, or answered with 429 or 5xx. The code or refresh token may
+    /// be used up; never send it again.
+    #[error("CentarisOne is not available: {0}")]
+    Unavailable(CoreError),
+    #[error("unexpected answer (status {status}, OAuth error {})", oauth_error.unwrap_or("not given"))]
+    Unexpected {
+        status: u16,
+        /// The OAuth `error`, when it is one of the registered codes.
+        oauth_error: Option<&'static str>,
+    },
+}
+
+/// A code outside this list is not shown, because an answer could put anything there.
+const OAUTH_ERRORS: [&str; 10] = [
+    "access_denied",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "invalid_target",
+    "server_error",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+];
+
+#[derive(Deserialize)]
+pub(crate) struct TokenAnswer {
+    pub(crate) access_token: String,
+    token_type: String,
+    #[serde(default)]
+    pub(crate) id_token: Option<String>,
+    #[serde(default)]
+    pub(crate) refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Value,
+}
+
+impl TokenAnswer {
+    pub(crate) fn expires_in(&self) -> Option<i64> {
+        self.expires_in.as_i64()
+    }
+}
+
+pub(crate) fn read_tokens(url: &str, resp: &HttpResponse) -> Result<TokenAnswer, TokenError> {
+    if resp.status != 200 {
+        return Err(read_refusal(url, resp));
+    }
+    json_object::<TokenAnswer>(&resp.body)
+        .ok()
+        .filter(|a| !a.access_token.is_empty() && a.token_type.eq_ignore_ascii_case("bearer"))
+        .ok_or(TokenError::Unexpected {
+            status: 200,
+            oauth_error: None,
+        })
+}
+
+/// For an answer that is not a success.
+pub(crate) fn read_refusal(url: &str, resp: &HttpResponse) -> TokenError {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+    }
+
+    let failed = CoreError::HttpStatus {
+        url: url.to_string(),
+        status: resp.status,
+    };
+    if failed.is_unavailable() {
+        return TokenError::Unavailable(failed);
+    }
+    let oauth_error = json_object::<Refusal>(&resp.body)
+        .ok()
+        .and_then(|r| OAUTH_ERRORS.into_iter().find(|known| *known == r.error));
+    match oauth_error {
+        Some("invalid_grant") if (400..500).contains(&resp.status) => TokenError::InvalidGrant,
+        Some("invalid_client") if (400..500).contains(&resp.status) => TokenError::InvalidClient,
+        _ => TokenError::Unexpected {
+            status: resp.status,
+            oauth_error,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::vectors;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Case {
+        name: String,
+        status: u16,
+        body: String,
+        outcome: String,
+        access_token: Option<String>,
+        id_token: Option<String>,
+        refresh_token: Option<String>,
+        expires_in: Option<i64>,
+    }
+
+    #[test]
+    fn matches_the_contract() {
+        let cases: Vec<Case> = vectors("pkce/testcases/token-response.json");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let resp = HttpResponse {
+                status: case.status,
+                body: case.body,
+            };
+            let got = read_tokens("https://auth.example.com/token", &resp);
+            let outcome = match &got {
+                Ok(answer) => {
+                    assert_eq!(Some(&answer.access_token), case.access_token.as_ref());
+                    assert_eq!(answer.id_token, case.id_token, "case {:?}", case.name);
+                    assert_eq!(answer.refresh_token, case.refresh_token);
+                    assert_eq!(answer.expires_in(), case.expires_in);
+                    "tokens"
+                }
+                Err(TokenError::InvalidGrant) => "invalid_grant",
+                Err(TokenError::InvalidClient) => "invalid_client",
+                Err(TokenError::Unavailable(_)) => "unavailable",
+                Err(TokenError::Unexpected { .. }) => "unexpected",
+            };
+            assert_eq!(outcome, case.outcome, "case {:?}", case.name);
+        }
+    }
+
+    #[test]
+    fn a_list_is_no_token_answer() {
+        let resp = HttpResponse {
+            status: 200,
+            body: r#"["at","Bearer",null,null,900]"#.into(),
+        };
+        assert!(read_tokens("https://auth.example.com/token", &resp).is_err());
+    }
+
+    #[test]
+    fn an_unknown_oauth_error_is_not_shown() {
+        let resp = HttpResponse {
+            status: 400,
+            body: r#"{"error":"SENTINEL"}"#.into(),
+        };
+        let err = read_refusal("https://auth.example.com/token", &resp);
+        assert!(!format!("{err} {err:?}").contains("SENTINEL"));
+    }
+}
