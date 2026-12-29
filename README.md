@@ -133,31 +133,46 @@ Keep the tokens in the credential store of the operating system: implement `Toke
 
 ```rust,no_run
 use centarisone::core::UreqFetch;
-use centarisone::verify::{Resource, Verifier, VerifyError, check_permission};
+use centarisone::verify::{CheckError, Resource, Verifier, VerifyError, check_permission};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let bearer_token = "";
 let issuer = "https://auth.example.com";
-let http = UreqFetch::default();
 // Once, at start-up. The second argument is your project number. No request goes out.
-let verifier = Verifier::new(issuer, "1234567890123456", http.clone())?;
+let verifier = Verifier::new(issuer, "1234567890123456", UreqFetch::default())?;
+// Permission checks get an HTTP client of their own.
+let permission_http = UreqFetch::default();
 
-match verifier.verify_access_token(bearer_token) {
-    Ok(claims) => println!("{} may enter", claims.sub),
-    Err(VerifyError::Rejected(reason)) => println!("answer 401: {reason}"),
-    Err(e) => println!("CentarisOne cannot be reached, answer 503: {e}"),
-}
+// For each request, the token first:
+let claims = match verifier.verify_access_token(bearer_token) {
+    Ok(claims) => claims,
+    Err(VerifyError::Rejected(reason)) => {
+        println!("401: {reason}");
+        return Ok(());
+    }
+    Err(e) => {
+        println!("503, CentarisOne cannot be reached: {e}");
+        return Ok(());
+    }
+};
 
-// For a decision that needs conditions or a policy:
+// Then, for a decision that needs conditions or a policy:
 let outlet = Resource::new("outlet", "o1");
-let decision =
-    check_permission(&http, issuer, bearer_token, "stock.update", Some(&outlet), None)?;
-println!("allowed: {}", decision.allowed);
+let (http, outlet) = (&permission_http, Some(&outlet));
+match check_permission(http, issuer, bearer_token, "stock.update", outlet, None) {
+    Ok(decision) if decision.allowed => println!("{} may update", claims.sub),
+    Ok(_) | Err(CheckError::Forbidden) => println!("403"),
+    Err(CheckError::Unauthorized) => println!("401"),
+    Err(CheckError::Unexpected { status: 429 | 500.., .. }) => println!("503"),
+    Err(CheckError::Core(e)) => println!("503, no answer: {e}"),
+    Err(e) => println!("500: {e}"),
+}
 # Ok(())
 # }
 ```
 
 - **Answer 503, not 401, when the keys cannot be read.** The token may be good, and a 401 makes the caller throw it away.
+- **Give `check_permission` its own `UreqFetch::default()`**, not a clone of the one that the verifier or a sign-in client has. A client runs 64 requests at the same time, so permission checks that hang would block key fetches and refreshes.
 - **A key ID that is not known** makes the verifier read the keys again, with 10 seconds between the end of one such read and the start of the next. While it runs, checks with a known key go on. Others wait for it until it has been running for 2 seconds, and then get the 503 case. Only the check that started it waits until it ends, at most the time limit of the HTTP client: more would need a background thread.
 - **`roles` and `permissions` in the claims** are the grants without a condition, in the organization `org_id`, as they were when the token was issued. They never see a deny policy or a conditional grant: a permission that a policy takes away is still in the list. A project that uses conditions or policies asks `check_permission`.
 
@@ -190,6 +205,7 @@ Change the dependency and the path: `centarisone_core` is `centarisone::core`, `
 - `exchange_code` takes the `iss` of the callback, which is required, and also returns the claims of the ID token. The ID token is also checked for type, issuer, audience, times and subject.
 - `wait_for_redirect` takes the attempt. `LoginAttempt` names its issuer and `client_id`.
 - `PkceClient` returns `PkceError::Token` when the token endpoint refuses or cannot be reached. `TokenSet::expires_in` is optional.
+- `PkceError::MissingIdToken` and `MalformedTokenResponse` are gone: such an answer is `TokenError::Unexpected`. So is `Core`: a discovery document of another issuer is `TokenError::Unavailable`.
 - `TokenStore` returns `Result`.
 - `Verifier` returns `VerifyError::Core`, not `Rejected(Signature)`, when the keys cannot be read. There are two more checks: `NotYetValid`, and required claims that are empty.
 - `check_permission` takes `Option`s for `resource` and `context`.

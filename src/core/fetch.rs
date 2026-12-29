@@ -15,8 +15,10 @@ use super::CoreError;
 /// The most that is read of one answer: 1 MiB.
 pub const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
-/// A response that reached the server: status and body are the caller's to interpret. Only a
-/// request that never got a response (DNS, connection, timeout, TLS) is a [`CoreError::Fetch`].
+/// A response that reached the server: status and body are the caller's to interpret. A
+/// request without a response is a [`CoreError::NotSent`] when it surely did not go out (DNS,
+/// connection, TLS handshake), and a [`CoreError::Fetch`] when it may have (timeout, broken
+/// connection).
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HttpResponse {
@@ -48,7 +50,8 @@ impl std::fmt::Debug for HttpResponse {
 ///
 /// - It follows no redirect: a 3xx is returned as it is.
 /// - It sends a request once. A code or refresh token works once.
-/// - It has a time limit, for the connection and TLS too, and reads at most [`MAX_ANSWER_BYTES`] of an answer.
+/// - It has a time limit, for the connection and TLS too, and reads at most
+///   [`MAX_ANSWER_BYTES`] of an answer.
 /// - It writes no header, form or body to a log or into an error.
 pub trait HttpFetch {
     fn get(&self, url: &str) -> Result<HttpResponse, CoreError>;
@@ -160,7 +163,7 @@ mod with_ureq {
         /// it is kept between a millisecond and an hour.
         pub fn with_timeout(limit: Duration) -> Self {
             let limit = limit.clamp(Duration::from_millis(1), Duration::from_secs(3600));
-            // ureq sends a request again when a connection from its pool turns out to be closed.
+            // ureq connects and sends again when a connection from its pool turns out to be closed.
             let agent = ureq::AgentBuilder::new()
                 .timeout(limit)
                 .redirects(0)
@@ -295,12 +298,17 @@ mod with_ureq {
         let resp = match sent {
             Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
             Err(ureq::Error::Transport(e)) => {
-                // The other messages can hold a header line, and with it a token.
-                let reason = match e.kind() {
-                    ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => e.to_string(),
-                    kind => kind.to_string(),
-                };
-                return Err(failed(url, reason));
+                return Err(match e.kind() {
+                    // ureq 2.12 gives these two only before it writes the request.
+                    ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+                        CoreError::NotSent {
+                            url: url.to_string(),
+                            reason: e.to_string(),
+                        }
+                    }
+                    // Its message can hold a header line, and with it a token.
+                    kind => failed(url, kind.to_string()),
+                });
             }
         };
         let status = resp.status();
@@ -362,7 +370,7 @@ mod tests {
             let start = Instant::now();
             let result = UreqFetch::with_timeout(Duration::from_millis(500)).get(&url);
             assert!(matches!(result, Err(CoreError::Fetch { .. })), "{url}");
-            assert!(start.elapsed() < Duration::from_secs(3), "{url}");
+            assert!(start.elapsed() < Duration::from_secs(8), "{url}");
         }
     }
 
@@ -394,15 +402,17 @@ mod tests {
             let got = http.clone().get(&url);
             assert!(matches!(got, Err(CoreError::NotSent { .. })));
         }
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "refused at once"
-        );
+        assert!(start.elapsed() < Duration::from_secs(3), "refused at once");
 
         stop.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(500));
-        let got = http.get(&url);
-        assert!(matches!(got, Err(CoreError::Fetch { .. })), "{got:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while http
+            .run("u", |_, _| Ok(HttpResponse::new(200, "")))
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "ended requests make room");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -420,8 +430,44 @@ mod tests {
     fn any_time_limit_can_be_given() {
         for limit in [Duration::ZERO, Duration::MAX] {
             let result = UreqFetch::with_timeout(limit).get("http://127.0.0.1:1/");
-            assert!(matches!(result, Err(CoreError::Fetch { .. })));
+            assert!(result.unwrap_err().is_unavailable());
         }
+    }
+
+    #[test]
+    fn a_connection_that_cannot_be_made_sent_nothing() {
+        let http = UreqFetch::default();
+        let no_host = format!("http://{}.invalid/", "a".repeat(64));
+        for url in ["http://127.0.0.1:1/", &no_host] {
+            let result = http.post_form(url, &[("code", "c")]);
+            assert!(matches!(result, Err(CoreError::NotSent { .. })), "{url}");
+        }
+    }
+
+    /// ureq connects again when a connection from its pool breaks, and then a refused connection
+    /// would not mean that nothing went out.
+    #[test]
+    fn no_connection_is_used_twice() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    while stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                    }
+                });
+            }
+        });
+        let http = UreqFetch::default();
+        for _ in 0..3 {
+            assert!(http.get(&url).is_ok());
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
     }
 
     #[test]

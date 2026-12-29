@@ -3,6 +3,7 @@ name = "centarisone"
 version = "0.1.0"
 description = "CentarisOne SDK: sign-in for web and desktop applications, token checks and permission checks."
 edition = "2024"
+rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/centarisone/centarisone-rust"
 publish = false

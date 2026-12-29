@@ -1,4 +1,5 @@
-//! PKCE S256 challenge derivation, RFC 7636 §4.1–4.2. Contract: `contract/auth/pkce/pkce-challenge.md`.
+//! PKCE S256 challenge derivation, RFC 7636 §4.1–4.2. Contract:
+//! `contract/auth/pkce/pkce-challenge.md`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;

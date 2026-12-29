@@ -1,4 +1,4 @@
-//! Where a `TokenSet` lives between runs. Changing this guidance needs the owner (`AGENTS.md`).
+//! Where a `TokenSet` lives between runs.
 
 use super::flow::TokenSet;
 

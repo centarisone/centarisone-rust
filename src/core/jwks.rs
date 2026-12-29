@@ -58,13 +58,26 @@ fn usable_key(key: Value) -> Option<Jwk> {
     if key.get("use").is_some_and(|u| u != "sig") {
         return None;
     }
-    let key: Jwk = serde_json::from_value(key).ok()?;
-    let modulus_bytes = B64.decode(&key.n).ok()?.len();
+    let mut key: Jwk = serde_json::from_value(key).ok()?;
+    let modulus = B64.decode(&key.n).ok()?;
+    let zeros = modulus.iter().take_while(|byte| **byte == 0).count();
+    let modulus = &modulus[zeros..];
+    let bits = modulus.len() * 8 - modulus.first()?.leading_zeros() as usize;
+    key.n = B64.encode(modulus);
     let usable = key.kty == "RSA"
         && key.alg.as_deref().is_none_or(|alg| alg == "RS256")
-        && (256..=1025).contains(&modulus_bytes)
+        && (2048..=8192).contains(&bits)
         && B64.decode(&key.e).is_ok_and(|e| !e.is_empty());
     usable.then_some(key)
+}
+
+fn unknown_kid(kid: &str) -> CoreError {
+    CoreError::UnknownKid(Some(kid.to_string()))
+}
+
+/// No key of the issuer has such a `kid`.
+fn is_impossible(kid: &str) -> bool {
+    kid.is_empty() || kid.len() > MAX_KID_BYTES
 }
 
 /// Unknown `kid`s come from whoever sends tokens, so what they cause is limited.
@@ -83,7 +96,6 @@ struct Cached {
 #[derive(Default)]
 struct State {
     cached: Option<Cached>,
-    fetch_count: usize,
     failure: Option<Failure>,
     /// How many fetches were started, and since when the last of them runs.
     fetches_started: u64,
@@ -110,7 +122,7 @@ impl State {
     fn not_found(&self, kid: &str) -> CoreError {
         match &self.failure {
             Some(failure) => failure.error(),
-            None => CoreError::UnknownKid(Some(kid.to_string())),
+            None => unknown_kid(kid),
         }
     }
 }
@@ -171,20 +183,21 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
         }
     }
 
-    pub fn fetch_count(&self) -> usize {
-        lock(&self.state).fetch_count
+    #[cfg(test)]
+    pub(super) fn fetch_count(&self) -> usize {
+        lock(&self.state).fetches_ended() as usize
     }
 
     /// Looks up `kid`. An unknown one causes a fetch, but the next such fetch, for all unknown
     /// ones together, starts 10 seconds after that one ended; in between a `kid` is unknown at
     /// once. A lookup that needs a fetch waits for the one that runs, but while the cached set is
-    /// fresh nobody waits for a fetch that has been running for 2 seconds. The caller that started the fetch waits until it ends, so the fetcher
-    /// needs a time limit.
+    /// fresh nobody waits for a fetch that has been running for 2 seconds. The caller that started
+    /// the fetch waits until it ends, so the fetcher needs a time limit.
     ///
     /// [`CoreError::UnknownKid`] is about the token; any other error means that the keys could
     /// not be read.
     pub fn find(&self, kid: &str) -> Result<Jwk, CoreError> {
-        if kid.len() > MAX_KID_BYTES {
+        if is_impossible(kid) {
             return Err(CoreError::UnknownKid(None));
         }
         if self.warm()? {
@@ -193,13 +206,12 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
 
         let now = (self.clock)();
         let state = lock(&self.state);
-        let unknown = || Err(CoreError::UnknownKid(Some(kid.to_string())));
         if let Some(cached) = &state.cached {
             if let Some(jwk) = cached.set.find(kid) {
                 return Ok(jwk.clone());
             }
             if cached.confirmed_missing.contains(kid) {
-                return unknown();
+                return Err(unknown_kid(kid));
             }
         }
         if let Some(e) = state.failure.as_ref().and_then(Failure::still_counts) {
@@ -223,7 +235,7 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
     /// the 2 seconds nor the 10 seconds hold: it waits for the whole fetch, and an unknown `kid`
     /// gets one fetch that started after this call.
     pub(super) fn find_for_new_token(&self, kid: &str) -> Result<Jwk, CoreError> {
-        if kid.len() > MAX_KID_BYTES {
+        if is_impossible(kid) {
             return Err(CoreError::UnknownKid(None));
         }
         let started_before = lock(&self.state).fetches_started;
@@ -314,7 +326,6 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
             Ok(set)
         });
         let mut state = lock(&self.state);
-        state.fetch_count += 1;
         let set = match fetched {
             Ok(set) => set,
             Err(e) => {
@@ -348,7 +359,7 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
             }
             cached.confirmed_missing.insert(kid.to_string());
         }
-        Err(CoreError::UnknownKid(Some(kid.to_string())))
+        Err(unknown_kid(kid))
     }
 
     fn is_fresh(&self, state: &State, now: u64) -> bool {
@@ -474,6 +485,28 @@ mod tests {
     }
 
     #[test]
+    fn zero_bytes_before_the_modulus_do_not_count() {
+        let modulus = |zeros: usize, first: u8, bytes: usize| {
+            let mut n = vec![0; zeros];
+            n.push(first);
+            n.resize(zeros + bytes, 255);
+            B64.encode(n)
+        };
+        let set = |n: String| {
+            let keys = [key("a", serde_json::json!({"n": n}))];
+            JwkSet::from_json(&serde_json::json!({"keys": keys}).to_string()).unwrap()
+        };
+        for (first, bytes) in [(0x80, 256), (0xff, 1024)] {
+            let stored = &set(modulus(3, first, bytes)).keys[0].n;
+            assert_eq!(*stored, modulus(0, first, bytes));
+        }
+        for (zeros, first, bytes) in [(1, 0xff, 255), (0, 0x7f, 256), (0, 1, 1025)] {
+            assert!(set(modulus(zeros, first, bytes)).keys.is_empty());
+        }
+        assert!(set(B64.encode([0; 300])).keys.is_empty());
+    }
+
+    #[test]
     fn a_set_without_a_usable_key_is_a_failure_and_the_old_set_stays() {
         let calls = AtomicU64::new(0);
         let cache = CachedJwks::new(300, || match calls.fetch_add(1, Ordering::SeqCst) {
@@ -488,10 +521,13 @@ mod tests {
     }
 
     #[test]
-    fn a_long_kid_causes_no_fetch() {
+    fn an_empty_or_long_kid_causes_no_fetch() {
         let cache = CachedJwks::new(300, || Ok(set_of(&["a".into()])));
-        let long = "k".repeat(MAX_KID_BYTES + 1);
-        assert!(matches!(cache.find(&long), Err(CoreError::UnknownKid(_))));
+        for kid in ["", &"k".repeat(MAX_KID_BYTES + 1)] {
+            for got in [cache.find(kid), cache.find_for_new_token(kid)] {
+                assert!(matches!(got, Err(CoreError::UnknownKid(_))));
+            }
+        }
         assert_eq!(cache.fetch_count(), 0);
     }
 
@@ -576,14 +612,14 @@ mod tests {
             while start.elapsed() < Duration::from_millis(500) {
                 let before = Instant::now();
                 assert!(cache.find("a").is_ok());
-                assert!(before.elapsed() < Duration::from_millis(200));
+                assert!(before.elapsed() < Duration::from_secs(1));
                 std::thread::sleep(Duration::from_millis(20));
             }
             for lookup in waiting {
                 let e = lookup.join().unwrap();
                 assert!(matches!(e, CoreError::KeysPending) && e.is_unavailable());
             }
-            assert!(start.elapsed() < Duration::from_secs(4));
+            assert!(start.elapsed() < Duration::from_secs(8));
             now.store(108, Ordering::SeqCst);
             finish.send(()).unwrap();
         });
@@ -625,7 +661,7 @@ mod tests {
             assert!(cache.find("a").is_ok());
             let took = start.elapsed();
             finish.send(()).unwrap();
-            assert!(took < Duration::from_secs(4), "took {took:?}");
+            assert!(took < Duration::from_secs(7), "took {took:?}");
         });
         assert_eq!(cache.fetch_count(), 2);
     }

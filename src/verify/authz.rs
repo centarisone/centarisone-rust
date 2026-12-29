@@ -87,6 +87,9 @@ struct ResponseEnvelope {
 
 /// POSTs to `<issuer_url>/api/v1/authz/check`. Leave out `resource` and `context` when the
 /// permission needs none.
+///
+/// Give it an `http` of its own. With the one of a [`Verifier`](super::Verifier) or a sign-in
+/// client, permission checks that hang take up the requests that those need.
 pub fn check_permission(
     http: &impl HttpFetch,
     issuer_url: &str,
@@ -110,8 +113,14 @@ pub fn check_permission(
     if let Some(context) = context {
         body["context"] = context.clone();
     }
-    let resp = http.post_json_bearer(&url, access_token, &body.to_string())?;
-    decode_response(resp.status, &resp.body)
+    match http.post_json_bearer(&url, access_token, &body.to_string()) {
+        Ok(resp) => decode_response(resp.status, &resp.body),
+        Err(CoreError::AnswerTooLarge { status, .. }) => Err(CheckError::Unexpected {
+            status,
+            detail: "the answer is too large".into(),
+        }),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn decode_response(status: u16, body: &str) -> Result<Decision, CheckError> {

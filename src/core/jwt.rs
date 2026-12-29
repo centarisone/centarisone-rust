@@ -1,6 +1,6 @@
 //! The pure, network-free half of token checking: does a compact JWT's signature verify under
-//! RS256 against a JWK Set? Contract: `contract/auth/core/jwt-verify.md`. No claim (`exp`, `iss`, `typ`,
-//! ...) is checked here — that's a caller's business rule (see [`crate::verify`]).
+//! RS256 against a JWK Set? Contract: `contract/auth/core/jwt-verify.md`. No claim (`exp`, `iss`,
+//! `typ`, ...) is checked here: that is a caller's business rule (see [`crate::verify`]).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;

@@ -48,20 +48,16 @@ pub enum WebError {
     },
     #[error("discovery names no {0}")]
     MissingEndpoint(&'static str),
-    /// The discovery document is of another issuer.
-    #[error(transparent)]
-    Core(CoreError),
 }
 
 impl WebError {
     pub(super) fn from_core(e: CoreError, request_sent: bool) -> Self {
         match e {
             CoreError::InvalidConfig(why) => Self::InvalidConfig(why),
-            source if source.is_unavailable() => Self::Unavailable {
+            source => Self::Unavailable {
                 source,
                 request_sent,
             },
-            other => Self::Core(other),
         }
     }
 }

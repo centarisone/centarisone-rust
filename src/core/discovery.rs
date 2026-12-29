@@ -19,8 +19,9 @@ pub struct Discovery {
     pub end_session_endpoint: Option<String>,
 }
 
-/// Mirrors the wire shape; every field required here is required in [`Discovery`]. `#[serde(deny_unknown_fields)]`
-/// is deliberately NOT set — a future discovery field must not break an older client.
+/// Mirrors the wire shape; every field required here is required in [`Discovery`].
+/// `#[serde(deny_unknown_fields)]` is deliberately NOT set: a future discovery field must not break
+/// an older client.
 #[derive(Deserialize)]
 struct Raw {
     issuer: String,

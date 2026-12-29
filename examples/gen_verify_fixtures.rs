@@ -1,6 +1,6 @@
-//! Writes `contract/auth/verify/testcases/access-token.json` again: `cargo run --example gen_verify_fixtures`. The TEST keys
-//! exist only for these vectors, and a fixed seed makes them, so the bytes change only with the
-//! cases.
+//! Writes `contract/auth/verify/testcases/access-token.json` again:
+//! `cargo run --example gen_verify_fixtures`. The TEST keys exist only for these vectors, and a
+//! fixed seed makes them, so the bytes change only with the cases.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;

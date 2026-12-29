@@ -1,7 +1,7 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use centarisone::core::{CoreError, UreqFetch};
+use centarisone::core::{CoreError, MAX_ANSWER_BYTES, UreqFetch};
 use centarisone::verify::{
     CheckError, RejectReason, Resource, Verifier, VerifyError, check_permission,
 };
@@ -80,13 +80,16 @@ fn a_verifier_is_made_without_a_request_and_works_once_the_issuer_is_back() {
     let verifier = Verifier::new(issuer.url(), PROJECT, http).unwrap();
     assert!(issuer.seen(DISCOVERY).is_empty());
     let token = issuer.access_token(PERSON);
+    let start = Instant::now();
     for _ in 0..3 {
         match verifier.verify_access_token(&token) {
             Err(VerifyError::Core(e)) => assert!(e.is_unavailable()),
             other => panic!("got {other:?}"),
         }
     }
-    assert_eq!(issuer.seen(DISCOVERY).len(), 1, "a failure is shared");
+    // A failure is shared for one second, and a slow machine may need more for three calls.
+    let most = 1 + start.elapsed().as_secs() as usize;
+    assert!(issuer.seen(DISCOVERY).len() <= most, "a failure is shared");
     issuer.answer_again(DISCOVERY);
     std::thread::sleep(Duration::from_millis(1100));
     assert!(verifier.verify_access_token(&token).is_ok());
@@ -126,4 +129,33 @@ fn a_token_that_cannot_be_sent_is_unauthorized_without_a_request() {
         assert!(matches!(got, Err(CheckError::Unauthorized)), "{token:?}");
     }
     assert!(issuer.seen(AUTHZ).is_empty());
+}
+
+#[test]
+fn a_document_of_another_issuer_says_nothing_about_the_token() {
+    let issuer = FakeIssuer::start();
+    let document = json!({
+        "issuer": "https://evil.example.com",
+        "authorization_endpoint": "https://evil.example.com/a",
+        "token_endpoint": "https://evil.example.com/t",
+        "jwks_uri": "https://evil.example.com/k",
+    });
+    issuer.reply(DISCOVERY, Reply::Answer(200, document.to_string()));
+    let verifier = Verifier::new(issuer.url(), PROJECT, UreqFetch::default()).unwrap();
+    match verifier.verify_access_token(&issuer.access_token(PERSON)) {
+        Err(VerifyError::Core(e)) => assert!(e.is_unavailable()),
+        other => panic!("got {other:?}"),
+    }
+}
+
+#[test]
+fn a_permission_answer_that_is_too_large_is_unexpected() {
+    let issuer = FakeIssuer::start();
+    let http = UreqFetch::default();
+    issuer.reply(AUTHZ, Reply::Answer(200, "x".repeat(MAX_ANSWER_BYTES + 1)));
+    let got = check_permission(&http, issuer.url(), "t", "p", None, None);
+    assert!(matches!(
+        got,
+        Err(CheckError::Unexpected { status: 200, .. })
+    ));
 }

@@ -430,6 +430,19 @@ fn a_code_is_not_spent_when_the_keys_cannot_be_read() {
 }
 
 #[test]
+fn a_refused_connection_uses_up_no_code_and_no_refresh_token() {
+    let issuer = FakeIssuer::start();
+    let client = issuer.web_client();
+    let refresh_token = sign_in(&issuer, &client).unwrap().refresh_token.unwrap();
+    let attempt = start(&client);
+    let back = issuer.browser(&attempt.authorize_url);
+    issuer.stop();
+    let got = client.exchange_code(&attempt, &back.code, &back.state, Some(&back.iss));
+    assert!(before_sending(&got.unwrap_err()));
+    assert!(before_sending(&client.refresh(&refresh_token).unwrap_err()));
+}
+
+#[test]
 fn keys_that_fail_after_the_code_went_out_are_told_apart() {
     let issuer = FakeIssuer::start();
     let client = issuer.web_client();
@@ -477,7 +490,7 @@ fn a_discovery_document_of_another_issuer_or_behind_a_redirect_is_refused() {
         "jwks_uri": "https://evil.example.com/k",
     });
     issuer.reply(DISCOVERY, Reply::Answer(200, document.to_string()));
-    assert!(matches!(begin(), Err(WebError::Core(_))));
+    assert!(before_sending(&begin().unwrap_err()));
 }
 
 #[test]

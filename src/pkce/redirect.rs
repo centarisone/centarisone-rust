@@ -44,9 +44,9 @@ pub fn is_literal_localhost(uri: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// `true` only for a redirect URI this crate's own authorize request may legitimately build:
-/// `http` to the literal loopback IP (`127.0.0.1` or `::1`), any port, no fragment, no user name — the
-/// allowlist a caller's own `redirect_uri` must satisfy before `begin_login` uses it. **Not**
+/// `true` only for a redirect URI this crate's own authorize request may legitimately build: `http`
+/// to the literal loopback IP (`127.0.0.1` or `::1`), any port, no fragment, no user name. It is
+/// the allowlist a caller's own `redirect_uri` must satisfy before `begin_login` uses it. **Not**
 /// satisfied by the hostname `localhost` (use [`is_literal_localhost`] to explain that specific
 /// rejection) and **not** satisfied by any non-loopback host, including a fully remote one.
 pub fn is_loopback_http_uri(uri: &str) -> bool {

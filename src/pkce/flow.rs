@@ -6,7 +6,9 @@ use thiserror::Error;
 
 use super::attempt::{CallbackRefused, EMPTY_CODE, LoginAttempt, Secrets, scope_text};
 use super::redirect::{is_literal_localhost, is_loopback_http_uri};
-use crate::core::{CoreError, HttpFetch, Issuer, TokenError, now_secs, read_tokens, sent};
+use crate::core::{
+    CoreError, HttpFetch, Issuer, TokenError, UNEXPECTED_200, now_secs, read_tokens, sent,
+};
 use crate::verify::{IdClaims, IdTokenReason, check_id_token};
 
 /// Holds no code, verifier or token, so it can go to a log.
@@ -39,33 +41,25 @@ pub enum PkceError {
     IssuerMismatch,
     #[error("id token's nonce does not match the one begin_login generated")]
     NonceMismatch,
-    #[error("token endpoint response had no id_token")]
-    MissingIdToken,
     /// The signature of the ID token did not verify.
     #[error("id token did not verify")]
     IdTokenInvalid,
     /// The ID token is signed by the issuer, but it is not for this sign-in.
     #[error("id token refused: {0}")]
     IdTokenRefused(IdTokenReason),
-    #[error("token endpoint response was not a token response")]
-    MalformedTokenResponse,
     /// The token endpoint gave no tokens, or CentarisOne could not be reached.
     #[error(transparent)]
     Token(#[from] TokenError),
-    /// The discovery document is of another issuer.
-    #[error(transparent)]
-    Core(CoreError),
 }
 
 impl PkceError {
     fn from_core(e: CoreError, request_sent: bool) -> Self {
         match e {
             CoreError::InvalidConfig(why) => Self::InvalidConfig(why),
-            source if source.is_unavailable() => Self::Token(TokenError::Unavailable {
+            source => Self::Token(TokenError::Unavailable {
                 source,
                 request_sent,
             }),
-            other => Self::Core(other),
         }
     }
 }
@@ -203,14 +197,9 @@ impl<Http: HttpFetch + Send + Sync + 'static> PkceClient<Http> {
         ];
         let url = &discovery.token_endpoint;
         let resp = sent(self.issuer.http.post_form(url, &form))?;
-        let answer = match read_tokens(url, &resp) {
-            Err(TokenError::Unexpected { status: 200, .. }) => {
-                return Err(PkceError::MalformedTokenResponse);
-            }
-            other => other?,
-        };
+        let answer = read_tokens(url, &resp)?;
         let expires_in = answer.expires_in();
-        let id_token = answer.id_token.ok_or(PkceError::MissingIdToken)?;
+        let id_token = answer.id_token.ok_or(UNEXPECTED_200)?;
         let (outcome, issuer) = self
             .issuer
             .check_new(&id_token)

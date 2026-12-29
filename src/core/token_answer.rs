@@ -32,6 +32,12 @@ pub enum TokenError {
     },
 }
 
+/// A 200 that misses something.
+pub(crate) const UNEXPECTED_200: TokenError = TokenError::Unexpected {
+    status: 200,
+    oauth_error: None,
+};
+
 /// A code outside this list is not shown, because an answer could put anything there.
 const OAUTH_ERRORS: [&str; 15] = [
     "access_denied",
@@ -100,10 +106,7 @@ pub(crate) fn read_tokens(url: &str, resp: &HttpResponse) -> Result<TokenAnswer,
     json_object::<TokenAnswer>(&resp.body)
         .ok()
         .filter(|a| !a.access_token.is_empty() && a.token_type.eq_ignore_ascii_case("bearer"))
-        .ok_or(TokenError::Unexpected {
-            status: 200,
-            oauth_error: None,
-        })
+        .ok_or(UNEXPECTED_200)
 }
 
 /// For an answer that is not a success.

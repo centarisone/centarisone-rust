@@ -9,7 +9,7 @@ use url::form_urlencoded::byte_serialize;
 use super::config::{WebConfig, is_number};
 use super::{LoginAttempt, WebError};
 use crate::core::{
-    CoreError, Discovery, HttpFetchBasic, HttpResponse, Issuer, TokenAnswer, TokenError,
+    CoreError, Discovery, HttpFetchBasic, HttpResponse, Issuer, TokenAnswer, UNEXPECTED_200,
     issuer_base, now_secs, read_refusal, read_tokens, sent,
 };
 use crate::pkce::{EMPTY_CODE, Secrets, scope_text};
@@ -269,11 +269,6 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
         claims.map_err(WebError::AccessTokenRefused)
     }
 }
-
-const UNEXPECTED_200: TokenError = TokenError::Unexpected {
-    status: 200,
-    oauth_error: None,
-};
 
 fn before_sending(e: CoreError) -> WebError {
     WebError::from_core(e, false)

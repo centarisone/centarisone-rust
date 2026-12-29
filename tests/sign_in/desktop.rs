@@ -242,3 +242,38 @@ fn right_after_a_rotation_slow_keys_cost_nobody_a_code() {
     });
     assert_eq!(issuer.seen(KEYS).len(), before + 1);
 }
+
+#[test]
+fn a_refused_connection_uses_up_no_code() {
+    let issuer = FakeIssuer::start();
+    let client = client(&issuer);
+    let (attempt, back) = come_back(&issuer, &client);
+    finish(&client, &attempt, &back).unwrap();
+    let (attempt, back) = come_back(&issuer, &client);
+    issuer.stop();
+    assert!(matches!(
+        finish(&client, &attempt, &back),
+        Err(PkceError::Token(TokenError::Unavailable {
+            request_sent: false,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn an_answer_that_misses_a_token_is_unexpected() {
+    let issuer = FakeIssuer::start();
+    let client = client(&issuer);
+    for body in [
+        json!({"access_token": "at", "token_type": "Bearer"}),
+        json!({"id_token": "it", "token_type": "Bearer"}),
+        json!("x"),
+    ] {
+        issuer.reply(TOKEN, Reply::Answer(200, body.to_string()));
+        let (attempt, back) = come_back(&issuer, &client);
+        assert!(matches!(
+            finish(&client, &attempt, &back),
+            Err(PkceError::Token(TokenError::Unexpected { status: 200, .. }))
+        ));
+    }
+}

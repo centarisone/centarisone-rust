@@ -20,7 +20,9 @@ pub use jwt::{JwtOutcome, header_kid, verify_signature};
 pub use token_answer::TokenError;
 
 pub(crate) use issuer::{Issuer, issuer_base, same_issuer};
-pub(crate) use token_answer::{TokenAnswer, known_oauth_error, read_refusal, read_tokens, sent};
+pub(crate) use token_answer::{
+    TokenAnswer, UNEXPECTED_200, known_oauth_error, read_refusal, read_tokens, sent,
+};
 pub(crate) use util::{ct_str_eq, https_or_local, json_object, now_secs};
 
 use jwt::verify_with;
@@ -62,8 +64,9 @@ pub enum CoreError {
 }
 
 impl CoreError {
-    /// What was needed from CentarisOne could not be read. It says nothing about the token or the
-    /// person: an API answers its own caller with 503, not 401.
+    /// What was needed from CentarisOne could not be read, or came from another issuer. It says
+    /// nothing about the token or the person: an API answers its own caller with 503. Only
+    /// [`VerifyError::Rejected`](crate::verify::VerifyError::Rejected) means 401.
     pub fn is_unavailable(&self) -> bool {
         match self {
             Self::Fetch { .. }
@@ -72,8 +75,9 @@ impl CoreError {
             | Self::AnswerTooLarge { .. }
             | Self::Discovery(_)
             | Self::Jwks(_)
-            | Self::KeysPending => true,
-            Self::InvalidConfig(_) | Self::UnknownKid(_) | Self::IssuerMismatch { .. } => false,
+            | Self::KeysPending
+            | Self::IssuerMismatch { .. } => true,
+            Self::InvalidConfig(_) | Self::UnknownKid(_) => false,
         }
     }
 }

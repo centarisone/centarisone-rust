@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
@@ -74,6 +75,7 @@ struct Grant {
 #[derive(Default)]
 struct State {
     url: String,
+    stopped: AtomicBool,
     seen: Mutex<Vec<Seen>>,
     replies: Mutex<HashMap<String, Reply>>,
     grants: Mutex<HashMap<String, Grant>>,
@@ -103,10 +105,24 @@ impl FakeIssuer {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let state = shared.clone();
+                if state.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
                 std::thread::spawn(move || state.serve(stream.unwrap()));
             }
         });
         Self(state)
+    }
+
+    /// From now on, every connection is refused.
+    pub fn stop(&self) {
+        self.0.stopped.store(true, Ordering::SeqCst);
+        let address = self.0.url.strip_prefix("http://").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(address).is_ok() {
+            assert!(Instant::now() < deadline, "the issuer still listens");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn url(&self) -> &str {
