@@ -23,7 +23,7 @@ pub(crate) use issuer::{Issuer, issuer_base, same_issuer};
 pub(crate) use token_answer::{TokenAnswer, known_oauth_error, read_refusal, read_tokens, sent};
 pub(crate) use util::{ct_str_eq, https_or_local, json_object, now_secs};
 
-use jwt::verify_with_cache;
+use jwt::verify_with;
 
 use thiserror::Error;
 
@@ -40,6 +40,9 @@ pub enum CoreError {
     /// The request got no answer. An own [`HttpFetch`] keeps headers and bodies out of `reason`.
     #[error("http fetch of {url} failed: {reason}")]
     Fetch { url: String, reason: String },
+    /// The request did not go out, so nothing is used up.
+    #[error("http fetch of {url} was not sent: {reason}")]
+    NotSent { url: String, reason: String },
     #[error("http fetch of {url} returned status {status}")]
     HttpStatus { url: String, status: u16 },
     #[error("the answer of {url} is larger than {MAX_ANSWER_BYTES} bytes")]
@@ -64,6 +67,7 @@ impl CoreError {
     pub fn is_unavailable(&self) -> bool {
         match self {
             Self::Fetch { .. }
+            | Self::NotSent { .. }
             | Self::HttpStatus { .. }
             | Self::AnswerTooLarge { .. }
             | Self::Discovery(_)

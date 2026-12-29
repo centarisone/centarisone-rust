@@ -73,7 +73,7 @@ impl TokenAnswer {
     }
 }
 
-/// What became of a request that went out.
+/// What became of a request with a code or a refresh token.
 pub(crate) fn sent(result: Result<HttpResponse, CoreError>) -> Result<HttpResponse, TokenError> {
     result.map_err(|e| match e {
         CoreError::AnswerTooLarge { status, .. } if !is_overloaded(status) => {
@@ -83,8 +83,8 @@ pub(crate) fn sent(result: Result<HttpResponse, CoreError>) -> Result<HttpRespon
             }
         }
         source => TokenError::Unavailable {
+            request_sent: !matches!(source, CoreError::NotSent { .. }),
             source,
-            request_sent: true,
         },
     })
 }
@@ -177,6 +177,29 @@ mod tests {
                 Err(TokenError::Unexpected { .. }) => "unexpected",
             };
             assert_eq!(outcome, case.outcome, "case {:?}", case.name);
+        }
+    }
+
+    #[test]
+    fn a_request_that_did_not_go_out_used_nothing_up() {
+        let (url, reason) = (String::new(), String::new());
+        let failures = [
+            (
+                CoreError::NotSent {
+                    url: url.clone(),
+                    reason: reason.clone(),
+                },
+                false,
+            ),
+            (CoreError::Fetch { url, reason }, true),
+        ];
+        for (failure, went_out) in failures {
+            match sent(Err(failure)) {
+                Err(TokenError::Unavailable { request_sent, .. }) => {
+                    assert_eq!(request_sent, went_out);
+                }
+                other => panic!("got {other:?}"),
+            }
         }
     }
 

@@ -172,10 +172,34 @@ fn a_new_signing_key_is_found_and_an_unknown_one_is_refused() {
         "one more fetch for the unknown kid"
     );
 
-    let client = issuer.web_client();
-    assert!(client.refresh("SENTINEL-unknown").is_err());
     issuer.reply(KEYS, keys("k1"));
     sign_in(&issuer, &client).unwrap();
+    assert_eq!(issuer.seen(KEYS).len(), 3, "no pause for a new token");
+}
+
+#[test]
+fn right_after_a_rotation_slow_keys_cost_nobody_a_code_or_refresh_token() {
+    let issuer = FakeIssuer::start();
+    let other = issuer.web_client();
+    let refresh_token = || sign_in(&issuer, &other).unwrap().refresh_token.unwrap();
+    let tokens = [refresh_token(), refresh_token()];
+
+    let client = issuer.web_client();
+    let old = json!({"kid": "old", "kty": "RSA", "n": public_modulus(), "e": "AQAB"});
+    issuer.reply(KEYS, Reply::Answer(200, json!({"keys": [old]}).to_string()));
+    assert!(client.client_credentials().is_err());
+    let before = issuer.seen(KEYS).len();
+
+    issuer.reply(KEYS, Reply::Late(Duration::from_secs(3)));
+    std::thread::scope(|s| {
+        for token in &tokens {
+            s.spawn(|| client.refresh(token).unwrap());
+        }
+        for _ in 0..2 {
+            s.spawn(|| sign_in(&issuer, &client).unwrap());
+        }
+    });
+    assert_eq!(issuer.seen(KEYS).len(), before + 1);
 }
 
 #[test]

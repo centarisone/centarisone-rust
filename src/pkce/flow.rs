@@ -213,7 +213,7 @@ impl<Http: HttpFetch + Send + Sync + 'static> PkceClient<Http> {
         let id_token = answer.id_token.ok_or(PkceError::MissingIdToken)?;
         let (outcome, issuer) = self
             .issuer
-            .check(&id_token)
+            .check_new(&id_token)
             .map_err(|e| PkceError::from_core(e, true))?;
         let claims = check_id_token(
             outcome,

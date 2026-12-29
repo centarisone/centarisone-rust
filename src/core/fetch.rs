@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 #[cfg(feature = "ureq-fetch")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "ureq-fetch")]
 use std::time::Duration;
 
 use super::CoreError;
@@ -106,12 +108,15 @@ impl<T: HttpFetchBasic + ?Sized> HttpFetchBasic for Arc<T> {
 
 /// The default [`HttpFetch`], built on `ureq` (blocking, no async runtime): 10 seconds for a
 /// request, no redirect, no retry, [`MAX_ANSWER_BYTES`] of an answer, and no proxy from the
-/// environment. A clone shares its settings.
+/// environment. At most 64 requests run at the same time; one more is refused at once as
+/// [`CoreError::NotSent`]. A clone shares the settings and that limit.
 #[cfg(feature = "ureq-fetch")]
 #[derive(Clone)]
 pub struct UreqFetch {
     agent: ureq::Agent,
     limit: Duration,
+    max_running: usize,
+    running: Arc<AtomicUsize>,
 }
 
 #[cfg(feature = "ureq-fetch")]
@@ -120,7 +125,20 @@ mod with_ureq {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{CoreError, HttpFetch, HttpFetchBasic, HttpResponse, MAX_ANSWER_BYTES, UreqFetch};
+    use super::{
+        Arc, AtomicUsize, CoreError, HttpFetch, HttpFetchBasic, HttpResponse, MAX_ANSWER_BYTES,
+        Ordering, UreqFetch,
+    };
+
+    /// One running request. It counts until the request ends, also when nobody waits for it any
+    /// more, and also when it panics.
+    struct Running(Arc<AtomicUsize>);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     impl Default for UreqFetch {
         fn default() -> Self {
@@ -132,6 +150,7 @@ mod with_ureq {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("UreqFetch")
                 .field("timeout", &self.limit)
+                .field("max_running", &self.max_running)
                 .finish_non_exhaustive()
         }
     }
@@ -149,24 +168,60 @@ mod with_ureq {
                 .try_proxy_from_env(false)
                 .user_agent(concat!("centarisone-rust/", env!("CARGO_PKG_VERSION")))
                 .build();
-            Self { agent, limit }
+            Self {
+                agent,
+                limit,
+                max_running: 64,
+                running: Arc::default(),
+            }
+        }
+
+        /// How many requests may run at the same time, in place of 64 and at least 1. Set it before
+        /// cloning: the result counts its own requests. A request that ran out of time counts until
+        /// its connection ends.
+        pub fn with_max_running(self, max_running: usize) -> Self {
+            Self {
+                max_running: max_running.max(1),
+                running: Arc::default(),
+                ..self
+            }
+        }
+
+        fn start(&self) -> Option<Running> {
+            self.running
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                    (running < self.max_running).then_some(running + 1)
+                })
+                .ok()?;
+            Some(Running(self.running.clone()))
         }
 
         /// ureq's own limit covers neither DNS nor a TLS handshake that comes byte by byte, so
         /// the request runs on a thread that nobody waits for longer than the limit.
-        fn run(
+        pub(super) fn run(
             &self,
             url: &str,
             send: impl FnOnce(&ureq::Agent, &str) -> Result<HttpResponse, CoreError> + Send + 'static,
         ) -> Result<HttpResponse, CoreError> {
+            let not_sent = |reason: String| CoreError::NotSent {
+                url: url.to_string(),
+                reason,
+            };
+            let running = self
+                .start()
+                .ok_or_else(|| not_sent("too many requests are running".into()))?;
             let (done, wait) = mpsc::channel();
             let (agent, address) = (self.agent.clone(), url.to_string());
             std::thread::Builder::new()
                 .name("centarisone-http".into())
                 .spawn(move || {
-                    let _ = done.send(send(&agent, &address));
+                    let running = running;
+                    let answer = send(&agent, &address);
+                    // Before the caller goes on, who may send the next request at once.
+                    drop(running);
+                    let _ = done.send(answer);
                 })
-                .map_err(|e| failed(url, e.kind().to_string()))?;
+                .map_err(|e| not_sent(e.kind().to_string()))?;
             wait.recv_timeout(self.limit).unwrap_or_else(|e| {
                 Err(failed(
                     url,
@@ -309,6 +364,56 @@ mod tests {
             assert!(matches!(result, Err(CoreError::Fetch { .. })), "{url}");
             assert!(start.elapsed() < Duration::from_secs(3), "{url}");
         }
+    }
+
+    #[test]
+    fn requests_that_nobody_waits_for_any_more_are_limited() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, stopped) = (stream.unwrap(), stopped.clone());
+                std::thread::spawn(move || {
+                    let _ = stream.write_all(b"\x16\x03\x03\x3f\xff");
+                    while !stopped.load(Ordering::SeqCst) && stream.write_all(b"\x02").is_ok() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+        });
+
+        let http = UreqFetch::with_timeout(Duration::from_millis(100)).with_max_running(3);
+        for _ in 0..3 {
+            let got = http.clone().get(&url);
+            assert!(matches!(got, Err(CoreError::Fetch { .. })));
+        }
+        let start = Instant::now();
+        for _ in 0..50 {
+            let got = http.clone().get(&url);
+            assert!(matches!(got, Err(CoreError::NotSent { .. })));
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "refused at once"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        let got = http.get(&url);
+        assert!(matches!(got, Err(CoreError::Fetch { .. })), "{got:?}");
+    }
+
+    #[test]
+    fn a_finished_request_makes_room_at_once_also_after_a_panic() {
+        let http = UreqFetch::default().with_max_running(1);
+        for _ in 0..200 {
+            assert!(http.run("u", |_, _| Ok(HttpResponse::new(200, ""))).is_ok());
+        }
+        let got = http.run("u", |_, _| panic!("a broken request"));
+        assert!(matches!(got, Err(CoreError::Fetch { .. })));
+        assert!(http.run("u", |_, _| Ok(HttpResponse::new(200, ""))).is_ok());
     }
 
     #[test]

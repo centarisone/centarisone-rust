@@ -7,7 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use jsonwebtoken::{Algorithm, DecodingKey, crypto};
 use serde_json::{Map, Value};
 
-use super::{CachedJwks, CoreError, Jwk, JwkSet};
+use super::{CoreError, Jwk, JwkSet};
 
 /// The result of checking one token's signature. Deliberately not a `Result<_, CoreError>`:
 /// every outcome here is an ordinary verification result a caller must branch on, not an
@@ -100,7 +100,7 @@ fn json_part(part: &str) -> Option<Map<String, Value>> {
 
 /// Reads the `kid` out of a token that [`verify_signature`] could accept, without checking the
 /// signature. A caller uses this to decide which key to fetch (e.g. through
-/// [`CachedJwks::find`]).
+/// [`CachedJwks::find`](super::CachedJwks::find)).
 pub fn header_kid(token: &str) -> Option<String> {
     parse(token).ok()?.kid
 }
@@ -116,11 +116,11 @@ pub fn verify_signature(token: &str, jwks: &JwkSet) -> JwtOutcome {
     }
 }
 
-/// [`verify_signature`] with the key from the cache. An error means the keys could not be read,
-/// which says nothing about the token.
-pub(super) fn verify_with_cache<F: Fn() -> Result<JwkSet, CoreError>>(
+/// [`verify_signature`] with the key that `find` gets from the cache. An error means the keys could
+/// not be read, which says nothing about the token.
+pub(super) fn verify_with(
     token: &str,
-    keys: &CachedJwks<F>,
+    find: impl FnOnce(&str) -> Result<Jwk, CoreError>,
 ) -> Result<JwtOutcome, CoreError> {
     let parsed = match parse(token) {
         Ok(parsed) => parsed,
@@ -129,7 +129,7 @@ pub(super) fn verify_with_cache<F: Fn() -> Result<JwkSet, CoreError>>(
     let Some(kid) = parsed.kid.as_deref() else {
         return Ok(JwtOutcome::UnknownKid);
     };
-    match keys.find(kid) {
+    match find(kid) {
         Ok(jwk) => Ok(verify_with_key(parsed, &jwk)),
         Err(CoreError::UnknownKid(_)) => Ok(JwtOutcome::UnknownKid),
         Err(e) => Err(e),
@@ -155,6 +155,7 @@ fn verify_with_key(parsed: Parsed<'_>, jwk: &Jwk) -> JwtOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::CachedJwks;
     use crate::testing::vector_path;
     use std::fs;
 
@@ -225,7 +226,7 @@ mod tests {
         let mut seen = 0;
         for case in &fx.cases {
             if case.outcome == "malformed" || case.outcome == "unsupported_alg" {
-                assert!(verify_with_cache(&case.token, &keys).is_ok());
+                assert!(verify_with(&case.token, |kid| keys.find(kid)).is_ok());
                 seen += 1;
             }
         }

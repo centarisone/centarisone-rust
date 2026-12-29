@@ -3,8 +3,7 @@ use std::sync::Arc;
 use super::document::Document;
 use super::util::https_or_local;
 use super::{
-    CachedJwks, CoreError, Discovery, HttpFetch, JwkSet, JwtOutcome, parse_discovery,
-    verify_with_cache,
+    CachedJwks, CoreError, Discovery, HttpFetch, JwkSet, JwtOutcome, parse_discovery, verify_with,
 };
 
 /// How long the keys are used before they are read again: 5 minutes, as centarisone documents.
@@ -65,11 +64,21 @@ impl<Http> Issuer<Http> {
     /// The signature check, and the `iss` that the token must have. With fresh keys it neither
     /// reads nor waits for the discovery document.
     pub(crate) fn check(&self, token: &str) -> Result<(JwtOutcome, String), CoreError> {
-        let outcome = verify_with_cache(token, &self.keys)?;
+        Ok(self.with_iss(verify_with(token, |kid| self.keys.find(kid))?))
+    }
+
+    /// As [`check`](Self::check), only for a token that just came from the token endpoint: it
+    /// waits longer for a new key. A token that anyone can send never comes here.
+    pub(crate) fn check_new(&self, token: &str) -> Result<(JwtOutcome, String), CoreError> {
+        let find = |kid: &str| self.keys.find_for_new_token(kid);
+        Ok(self.with_iss(verify_with(token, find)?))
+    }
+
+    fn with_iss(&self, outcome: JwtOutcome) -> (JwtOutcome, String) {
         // The address of the keys came from a document, so one is known when a signature is good.
         let known = self.document.known();
         let iss = known.map_or_else(|| self.base.clone(), |document| document.issuer.clone());
-        Ok((outcome, iss))
+        (outcome, iss)
     }
 }
 

@@ -219,3 +219,26 @@ fn a_code_is_sent_once_whatever_the_answer() {
     }
     assert!(elsewhere.seen(TOKEN).is_empty());
 }
+
+#[test]
+fn right_after_a_rotation_slow_keys_cost_nobody_a_code() {
+    let issuer = FakeIssuer::start();
+    let client = client(&issuer);
+    let old = json!({"kid": "old", "kty": "RSA", "n": public_modulus(), "e": "AQAB"});
+    issuer.reply(KEYS, Reply::Answer(200, json!({"keys": [old]}).to_string()));
+    let (attempt, back) = come_back(&issuer, &client);
+    let got = finish(&client, &attempt, &back);
+    assert!(matches!(got, Err(PkceError::IdTokenInvalid)));
+    let before = issuer.seen(KEYS).len();
+
+    issuer.reply(KEYS, Reply::Late(Duration::from_secs(3)));
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let (attempt, back) = come_back(&issuer, &client);
+                finish(&client, &attempt, &back).unwrap();
+            });
+        }
+    });
+    assert_eq!(issuer.seen(KEYS).len(), before + 1);
+}

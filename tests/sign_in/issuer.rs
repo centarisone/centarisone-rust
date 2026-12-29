@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
@@ -43,6 +43,8 @@ pub type Change = fn(&mut Value);
 pub enum Reply {
     Answer(u16, String),
     Redirect(u16, String),
+    /// The usual answer, after this time.
+    Late(Duration),
     /// Reads the request and closes the connection.
     HangUp,
 }
@@ -230,7 +232,16 @@ impl State {
         self.seen.lock().unwrap().push(seen.clone());
 
         let planned = self.replies.lock().unwrap().get(&path).cloned();
-        let (status, location, body) = match planned.unwrap_or_else(|| self.answer(&seen)) {
+        let reply = match planned {
+            Some(Reply::Late(wait)) => {
+                std::thread::sleep(wait);
+                self.answer(&seen)
+            }
+            Some(reply) => reply,
+            None => self.answer(&seen),
+        };
+        let (status, location, body) = match reply {
+            Reply::Late(_) => unreachable!("answered above"),
             Reply::HangUp => return,
             Reply::Answer(status, body) => (status, String::new(), body),
             Reply::Redirect(status, to) => (status, format!("Location: {to}\r\n"), String::new()),

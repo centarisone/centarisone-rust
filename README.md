@@ -158,7 +158,7 @@ println!("allowed: {}", decision.allowed);
 ```
 
 - **Answer 503, not 401, when the keys cannot be read.** The token may be good, and a 401 makes the caller throw it away.
-- **A key ID that is not known** makes the verifier read the keys again, with 10 seconds between the end of one such read and the start of the next. While it runs, checks with a known key go on, and others wait 2 seconds at most and then get the 503 case. Only the check that started it waits until it ends, at most the time limit of the HTTP client: more would need a background thread.
+- **A key ID that is not known** makes the verifier read the keys again, with 10 seconds between the end of one such read and the start of the next. While it runs, checks with a known key go on. Others wait for it until it has been running for 2 seconds, and then get the 503 case. Only the check that started it waits until it ends, at most the time limit of the HTTP client: more would need a background thread.
 - **`roles` and `permissions` in the claims** are the grants without a condition, in the organization `org_id`, as they were when the token was issued. They never see a deny policy or a conditional grant: a permission that a policy takes away is still in the list. A project that uses conditions or policies asks `check_permission`.
 
 ## Features
@@ -176,6 +176,7 @@ Both are on by default.
 - It reads at most 1 MiB of an answer, follows no redirect, sends nothing twice and trusts the public certificate authorities only.
 - It ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`: a proxy from the environment would carry codes and tokens. An application that needs a proxy brings its own client.
 - Each request runs on a thread of its own. A call that ran out of time leaves that thread to end by itself.
+- At most 64 requests run at the same time, counted over all clones and with the ones that ran out of time. One more is refused at once and not sent, so `request_sent` is `false`. `UreqFetch::with_max_running` sets another number.
 
 To use another HTTP client, turn `ureq-fetch` off and implement `HttpFetch`, and `HttpFetchBasic` for the web client. Its documentation lists what the implementation must hold to: above all no redirect and no retry.
 

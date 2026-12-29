@@ -147,7 +147,7 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
         ])?;
         let expires_in = answer.expires_in();
         let id_token = answer.id_token.ok_or(UNEXPECTED_200)?;
-        let (outcome, issuer) = self.issuer.check(&id_token).map_err(after_sending)?;
+        let (outcome, issuer) = self.issuer.check_new(&id_token).map_err(after_sending)?;
         let id_claims = check_id_token(
             outcome,
             &issuer,
@@ -255,7 +255,7 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
     }
 
     fn check_access(&self, token: &str, sub: Option<&str>) -> Result<AccessClaims, WebError> {
-        let (outcome, issuer) = self.issuer.check(token).map_err(after_sending)?;
+        let (outcome, issuer) = self.issuer.check_new(token).map_err(after_sending)?;
         let claims = check_access_token(outcome, &issuer, &self.config.project_number, now_secs())
             .and_then(|claims| {
                 if claims.client_id != self.config.client_id {
