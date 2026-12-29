@@ -158,6 +158,7 @@ println!("allowed: {}", decision.allowed);
 ```
 
 - **Answer 503, not 401, when the keys cannot be read.** The token may be good, and a 401 makes the caller throw it away.
+- **A key ID that is not known** makes the verifier read the keys again, with 10 seconds between the end of one such read and the start of the next. While it runs, checks with a known key go on, and others wait 2 seconds at most and then get the 503 case. Only the check that started it waits until it ends, at most the time limit of the HTTP client: more would need a background thread.
 - **`roles` and `permissions` in the claims** are the grants without a condition, in the organization `org_id`, as they were when the token was issued. They never see a deny policy or a conditional grant: a permission that a policy takes away is still in the list. A project that uses conditions or policies asks `check_permission`.
 
 ## Features

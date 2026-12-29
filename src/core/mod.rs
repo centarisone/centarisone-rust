@@ -44,6 +44,9 @@ pub enum CoreError {
     HttpStatus { url: String, status: u16 },
     #[error("the answer of {url} is larger than {MAX_ANSWER_BYTES} bytes")]
     AnswerTooLarge { url: String, status: u16 },
+    /// Another caller is fetching the keys, and it takes too long to wait for.
+    #[error("the keys are still being fetched")]
+    KeysPending,
     #[error("no key found for kid {0:?} after refresh")]
     UnknownKid(Option<String>),
     /// OIDC Discovery 1.0 §4.3: a discovery document's `issuer` must equal the URL it was
@@ -64,7 +67,8 @@ impl CoreError {
             | Self::HttpStatus { .. }
             | Self::AnswerTooLarge { .. }
             | Self::Discovery(_)
-            | Self::Jwks(_) => true,
+            | Self::Jwks(_)
+            | Self::KeysPending => true,
             Self::InvalidConfig(_) | Self::UnknownKid(_) | Self::IssuerMismatch { .. } => false,
         }
     }

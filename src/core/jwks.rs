@@ -2,7 +2,8 @@
 //! `contract/auth/core/jwks-cache.md`.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -70,6 +71,7 @@ fn usable_key(key: Value) -> Option<Jwk> {
 const MAX_KID_BYTES: usize = 256;
 const MAX_CONFIRMED_MISSING: usize = 1000;
 const UNKNOWN_KID_PAUSE_SECS: u64 = 10;
+const UNKNOWN_KID_WAIT: Duration = Duration::from_secs(2);
 
 struct Cached {
     fetched_at_secs: u64,
@@ -83,8 +85,9 @@ struct State {
     cached: Option<Cached>,
     fetch_count: usize,
     failure: Option<Failure>,
-    /// When an unknown `kid` last caused a fetch.
-    unknown_kid_fetch_at: Option<u64>,
+    fetch_is_running: bool,
+    /// When the last fetch that an unknown `kid` caused came to its end.
+    unknown_kid_fetch_ended_at: Option<u64>,
 }
 
 /// A JWKS cache in front of a fetcher. `F` returns the current set from `jwks_uri` (typically an
@@ -96,7 +99,25 @@ pub struct CachedJwks<F> {
     ttl_secs: u64,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     state: Mutex<State>,
-    fetching: Mutex<()>,
+    fetch_ended: Condvar,
+}
+
+/// The one fetch that runs. It ends here also when the fetcher panics.
+struct Turn<'a, F: Fn() -> Result<JwkSet, CoreError>> {
+    cache: &'a CachedJwks<F>,
+    for_unknown_kid: bool,
+}
+
+impl<F: Fn() -> Result<JwkSet, CoreError>> Drop for Turn<'_, F> {
+    fn drop(&mut self) {
+        let now = (self.cache.clock)();
+        let mut state = lock(&self.cache.state);
+        state.fetch_is_running = false;
+        if self.for_unknown_kid {
+            state.unknown_kid_fetch_ended_at = Some(now);
+        }
+        self.cache.fetch_ended.notify_all();
+    }
 }
 
 impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
@@ -116,7 +137,7 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
             ttl_secs,
             clock: Box::new(clock),
             state: Mutex::default(),
-            fetching: Mutex::new(()),
+            fetch_ended: Condvar::new(),
         }
     }
 
@@ -124,9 +145,14 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
         lock(&self.state).fetch_count
     }
 
-    /// Looks up `kid`. An unknown one causes a fetch, but only once in 10 seconds for all unknown
-    /// ones together; in between it is unknown at once, and while a fetch runs it waits for that one. [`CoreError::UnknownKid`] is about the
-    /// token; any other error means that the keys could not be read.
+    /// Looks up `kid`. An unknown one causes a fetch, but the next such fetch, for all unknown
+    /// ones together, starts 10 seconds after that one ended; in between a `kid` is unknown at
+    /// once. While a fetch runs, a lookup that needs one waits for it, 2 seconds at most when the
+    /// cached set is fresh. The caller that started the fetch waits until it ends, so the fetcher
+    /// needs a time limit.
+    ///
+    /// [`CoreError::UnknownKid`] is about the token; any other error means that the keys could
+    /// not be read.
     pub fn find(&self, kid: &str) -> Result<Jwk, CoreError> {
         if kid.len() > MAX_KID_BYTES {
             return Err(CoreError::UnknownKid(None));
@@ -136,7 +162,7 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
         }
 
         let now = (self.clock)();
-        let mut state = lock(&self.state);
+        let state = lock(&self.state);
         let unknown = || Err(CoreError::UnknownKid(Some(kid.to_string())));
         if let Some(cached) = &state.cached {
             if let Some(jwk) = cached.set.find(kid) {
@@ -149,32 +175,38 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
         if let Some(e) = state.failure.as_ref().and_then(Failure::still_counts) {
             return Err(e);
         }
-        let _turn = match self.fetching.try_lock() {
-            Ok(turn) => turn,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                drop(state);
-                return self.wait_for_the_running_fetch(kid);
-            }
-        };
+        if state.fetch_is_running {
+            return self.wait_for_the_running_fetch(state, kid);
+        }
         let pausing = state
-            .unknown_kid_fetch_at
+            .unknown_kid_fetch_ended_at
             .is_some_and(|at| is_within(now, at, UNKNOWN_KID_PAUSE_SECS));
         if pausing {
             return unknown();
         }
-        state.unknown_kid_fetch_at = Some(now);
-        drop(state);
-        self.fetch_set()?;
+        let turn = self.start_fetch(state, true);
+        let fetched = self.fetch_set();
+        drop(turn);
+        fetched?;
         self.look_up_in_new_set(kid)
     }
 
-    /// Right after a rotation many good tokens carry a `kid` that only this fetch brings.
-    fn wait_for_the_running_fetch(&self, kid: &str) -> Result<Jwk, CoreError> {
-        drop(lock(&self.fetching));
-        let state = lock(&self.state);
+    /// Right after a rotation many good tokens carry a `kid` that only this fetch brings. The
+    /// limit keeps made-up ones from holding every worker of an API when the fetch hangs.
+    fn wait_for_the_running_fetch(
+        &self,
+        state: MutexGuard<'_, State>,
+        kid: &str,
+    ) -> Result<Jwk, CoreError> {
+        let (state, wait) = self
+            .fetch_ended
+            .wait_timeout_while(state, UNKNOWN_KID_WAIT, |state| state.fetch_is_running)
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(jwk) = state.cached.as_ref().and_then(|c| c.set.find(kid)) {
             return Ok(jwk.clone());
+        }
+        if wait.timed_out() {
+            return Err(CoreError::KeysPending);
         }
         match &state.failure {
             Some(failure) => Err(failure.error()),
@@ -184,25 +216,35 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
 
     /// Fetches when the cache is empty or stale. `true` when the set is newer than this call.
     pub(super) fn warm(&self) -> Result<bool, CoreError> {
-        if self.is_fresh() {
+        let now = (self.clock)();
+        let state = lock(&self.state);
+        if self.is_fresh(&state, now) {
             return Ok(false);
         }
-        let _turn = lock(&self.fetching);
-        if self.is_fresh() {
+        let state = self
+            .fetch_ended
+            .wait_while(state, |state| state.fetch_is_running)
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_fresh(&state, (self.clock)()) {
             return Ok(true);
         }
-        if let Some(e) = lock(&self.state)
-            .failure
-            .as_ref()
-            .and_then(Failure::still_counts)
-        {
+        if let Some(e) = state.failure.as_ref().and_then(Failure::still_counts) {
             return Err(e);
         }
+        let _turn = self.start_fetch(state, false);
         self.fetch_set()?;
         Ok(true)
     }
 
-    /// The caller holds `fetching`.
+    fn start_fetch(&self, mut state: MutexGuard<'_, State>, for_unknown_kid: bool) -> Turn<'_, F> {
+        state.fetch_is_running = true;
+        Turn {
+            cache: self,
+            for_unknown_kid,
+        }
+    }
+
+    /// The caller holds the [`Turn`].
     fn fetch_set(&self) -> Result<(), CoreError> {
         let now = (self.clock)();
         let fetched = (self.fetch)().and_then(|set| {
@@ -249,9 +291,8 @@ impl<F: Fn() -> Result<JwkSet, CoreError>> CachedJwks<F> {
         Err(CoreError::UnknownKid(Some(kid.to_string())))
     }
 
-    fn is_fresh(&self) -> bool {
-        let now = (self.clock)();
-        lock(&self.state)
+    fn is_fresh(&self, state: &State, now: u64) -> bool {
+        state
             .cached
             .as_ref()
             .is_some_and(|c| is_within(now, c.fetched_at_secs, self.ttl_secs))
@@ -269,7 +310,7 @@ mod tests {
     use crate::testing::vector_path;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::Instant;
 
     #[derive(serde::Deserialize)]
     struct Step {
@@ -443,6 +484,58 @@ mod tests {
             assert!(cache.find("a").is_ok());
         });
         assert_eq!(cache.fetch_count(), 2);
+    }
+
+    #[test]
+    fn a_hanging_fetch_holds_made_up_kids_for_two_seconds_and_good_ones_not_at_all() {
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        let may_finish = Mutex::new(may_finish);
+        let calls = AtomicU64::new(0);
+        let now = std::sync::Arc::new(AtomicU64::new(100));
+        let clock = now.clone();
+        let fetch = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                started.send(()).unwrap();
+                let wait = lock(&may_finish).recv_timeout(Duration::from_secs(10));
+                assert!(wait.is_ok(), "a lookup waited until the fetch ended");
+            }
+            Ok(set_of(&["a".into()]))
+        };
+        let cache = CachedJwks::with_clock(300, fetch, move || clock.load(Ordering::SeqCst));
+        assert!(cache.find("a").is_ok());
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(cache.find("made-up").is_err()));
+            has_started.recv().unwrap();
+            let start = Instant::now();
+            let waiting: Vec<_> = (0..8)
+                .map(|i| {
+                    let cache = &cache;
+                    s.spawn(move || cache.find(&format!("made-up-{i}")).unwrap_err())
+                })
+                .collect();
+            while start.elapsed() < Duration::from_millis(500) {
+                let before = Instant::now();
+                assert!(cache.find("a").is_ok());
+                assert!(before.elapsed() < Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for lookup in waiting {
+                let e = lookup.join().unwrap();
+                assert!(matches!(e, CoreError::KeysPending) && e.is_unavailable());
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+            now.store(108, Ordering::SeqCst);
+            finish.send(()).unwrap();
+        });
+
+        now.store(117, Ordering::SeqCst);
+        let got = cache.find("later");
+        assert!(matches!(got, Err(CoreError::UnknownKid(_))));
+        assert_eq!(cache.fetch_count(), 2, "9 seconds after the end");
+        now.store(118, Ordering::SeqCst);
+        assert!(cache.find("later").is_err());
+        assert_eq!(cache.fetch_count(), 3);
     }
 
     #[test]
