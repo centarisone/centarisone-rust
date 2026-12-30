@@ -64,7 +64,7 @@ match client.exchange_code(&attempt, code.unwrap_or_default(), state, iss) {
 # }
 ```
 
-After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before you end your own session, so that a person is not signed out on one side only. It does not say that CentarisOne ended the session.
+After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before a sign-in, to show a message of your own, and before you end your own session, so that a person is not signed out on one side only. It does not say that CentarisOne ended the session.
 
 ### What the application does
 
@@ -123,7 +123,7 @@ let authorization = format!("Bearer {}", token.access_token);
 # }
 ```
 
-The SDK keeps no token, and there is no refresh token: ask again before `expires_in` seconds are over. A `WebClient` has `client_credentials` too.
+The SDK keeps no token, and there is no refresh token: ask again before `access_claims.exp`, in seconds since 1970. A `WebClient` has `client_credentials` too.
 
 ## Desktop application
 

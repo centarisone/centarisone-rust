@@ -3,6 +3,19 @@
 //!
 //! The clients store no token and set no cookie. Threads can share one.
 
+macro_rules! debug_without_tokens {
+    ($($name:ident),+) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("sub", &self.access_claims.sub)
+                    .field("expires_in", &self.expires_in)
+                    .finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
 mod client;
 mod config;
 mod endpoint;

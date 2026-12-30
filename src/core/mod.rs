@@ -8,6 +8,7 @@ mod fetch;
 mod issuer;
 mod jwks;
 mod jwt;
+mod probe;
 mod token_answer;
 mod util;
 

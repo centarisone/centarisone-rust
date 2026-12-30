@@ -53,8 +53,7 @@ impl WebConfig {
         )
     }
 
-    pub(super) fn check(&self) -> Result<(), WebError> {
-        self.service().check()?;
+    pub(super) fn check_redirect(&self) -> Result<(), WebError> {
         if !allows_web_redirect(&self.redirect_uri) {
             return Err(WebError::InvalidConfig(
                 "redirect_uri is not an https address without fragment and user name",
@@ -174,7 +173,8 @@ mod tests {
             redirect_uri: "https://app.example.com/callback".into(),
             project_number: "1234567890123456".into(),
         };
-        assert!(good.check().is_ok());
+        let check = |c: &WebConfig| c.service().check().and_then(|()| c.check_redirect());
+        assert!(check(&good).is_ok());
         let bad: [fn(&mut WebConfig); 7] = [
             |c| c.client_id.clear(),
             |c| c.client_secret.clear(),
@@ -187,7 +187,7 @@ mod tests {
         for change in bad {
             let mut config = good.clone();
             change(&mut config);
-            assert!(matches!(config.check(), Err(WebError::InvalidConfig(_))));
+            assert!(matches!(check(&config), Err(WebError::InvalidConfig(_))));
         }
     }
 }

@@ -577,8 +577,24 @@ fn is_available_asks_every_time_and_waits_three_seconds() {
     issuer.reply(DISCOVERY, Reply::Late(Duration::from_secs(8)));
     let start = Instant::now();
     assert!(!client.is_available());
-    assert!(start.elapsed() < Duration::from_secs(6));
+    assert!(start.elapsed() < Duration::from_millis(4500));
 
     issuer.stop();
     assert!(!client.is_available());
+}
+
+#[test]
+fn many_callers_share_one_request_while_centarisone_hangs() {
+    let issuer = FakeIssuer::start();
+    let client = issuer.web_client();
+    client.client_credentials().unwrap();
+    issuer.reply(DISCOVERY, Reply::Late(Duration::from_secs(8)));
+    std::thread::scope(|s| {
+        let callers: Vec<_> = (0..70).map(|_| s.spawn(|| client.is_available())).collect();
+        assert!(callers.into_iter().all(|c| !c.join().unwrap()));
+    });
+    assert_eq!(issuer.seen(DISCOVERY).len(), 2);
+    client
+        .client_credentials()
+        .expect("the other calls still have room");
 }

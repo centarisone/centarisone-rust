@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use url::form_urlencoded::byte_serialize;
 
 use super::WebError;
-use super::client::debug_without_tokens;
 use super::config::ServiceConfig;
 use crate::core::{
     CoreError, Discovery, HttpFetchBasic, HttpResponse, Issuer, TokenAnswer, now_secs, read_tokens,

@@ -50,20 +50,7 @@ pub struct RefreshedTokens {
     pub access_claims: AccessClaims,
 }
 
-macro_rules! debug_without_tokens {
-    ($($name:ident),+) => {$(
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct(stringify!($name))
-                    .field("sub", &self.access_claims.sub)
-                    .field("expires_in", &self.expires_in)
-                    .finish_non_exhaustive()
-            }
-        }
-    )+};
-}
 debug_without_tokens!(SignIn, RefreshedTokens);
-pub(super) use debug_without_tokens;
 
 /// Signs people in to one web application.
 pub struct WebClient<Http> {
@@ -83,11 +70,9 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
     /// Checks `config`. No request goes out, so an application can start while CentarisOne is
     /// down. Make one at start-up and share it: it keeps the discovery document and the keys.
     pub fn new(config: WebConfig, http: Http) -> Result<Self, WebError> {
-        config.check()?;
-        Ok(Self {
-            endpoint: TokenEndpoint::new(&config.service(), http)?,
-            config,
-        })
+        let endpoint = TokenEndpoint::new(&config.service(), http)?;
+        config.check_redirect()?;
+        Ok(Self { config, endpoint })
     }
 
     /// Asks CentarisOne now, for at most 3 seconds. Call it before a sign-in or a sign-out, so that
