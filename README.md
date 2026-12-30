@@ -240,6 +240,8 @@ Change the dependency and the path: `centarisone_core` is `centarisone::core`, `
 
 ## Development
 
+[CONSTRAINTS.md](CONSTRAINTS.md) has the rules of the code. CI runs these checks:
+
 ```bash
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
