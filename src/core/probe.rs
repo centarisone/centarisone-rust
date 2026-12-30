@@ -3,12 +3,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(3);
-/// A request that still runs after this is given up, and the next caller starts another.
-const GIVE_UP: Duration = Duration::from_secs(10);
+use super::util::lock;
 
-/// Whether the issuer answers now. One request runs at a time, shared by all callers, so that they
-/// do not pile up while the issuer hangs. Nobody waits for one that has been running for `WAIT`.
+const WAIT: Duration = Duration::from_secs(3);
+
+/// Whether the issuer answers now. All callers within `WAIT` share one request, so that they do not
+/// pile up while the issuer hangs. After that it is given up, and the next caller starts another.
 #[derive(Default)]
 pub(super) struct Probe(Mutex<Option<Arc<Running>>>);
 
@@ -24,7 +24,7 @@ impl Probe {
     }
 
     fn join_or_start(&self, ask: impl FnOnce() -> bool + Send + 'static) -> Arc<Running> {
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = lock(&self.0);
         if let Some(running) = last.as_ref().filter(|r| r.can_be_joined()) {
             return running.clone();
         }
@@ -53,22 +53,53 @@ impl Running {
     }
 
     fn can_be_joined(&self) -> bool {
-        let answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
-        answer.is_none() && self.started.elapsed() < GIVE_UP
+        let answer = lock(&self.answer);
+        answer.is_none() && self.started.elapsed() < WAIT
     }
 
     fn end(&self, good: bool) {
-        *self.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(good);
+        *lock(&self.answer) = Some(good);
         self.ended.notify_all();
     }
 
     fn wait(&self) -> bool {
         let left = WAIT.saturating_sub(self.started.elapsed());
-        let answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        let answer = lock(&self.answer);
         let (answer, _) = self
             .ended
             .wait_timeout_while(answer, left, |answer| answer.is_none())
             .unwrap_or_else(PoisonError::into_inner);
         answer.unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn one_lost_request_does_not_answer_for_later_callers() {
+        let probe = Probe::default();
+        let (finish, may_finish) = mpsc::channel::<()>();
+        let start = Instant::now();
+        thread::scope(|s| {
+            let first = s.spawn(|| probe.is_good(move || may_finish.recv().is_ok()));
+            thread::sleep(Duration::from_secs(1));
+            assert!(!probe.is_good(|| true), "it joins the request that runs");
+            assert!(start.elapsed() < Duration::from_millis(3500));
+            assert!(!first.join().unwrap());
+        });
+        assert!(probe.is_good(|| true));
+        drop(finish);
+    }
+
+    #[test]
+    fn a_panic_is_a_no_at_once() {
+        let probe = Probe::default();
+        let start = Instant::now();
+        assert!(!probe.is_good(|| panic!("the transport is broken")));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(probe.is_good(|| true));
     }
 }
