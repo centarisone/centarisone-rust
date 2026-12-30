@@ -53,6 +53,9 @@ jobs:
           cargo test --locked --no-default-features
           RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --all-features
           cargo audit --deny yanked
+          make contract-verify
+          make fixtures contract-verify
+          git diff --exit-code
       - name: Package crate
         run: cargo package --locked
       - id: crate
@@ -84,7 +87,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crate-package
-          path: artifact
+          path: ${{ runner.temp }}/artifact
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
       - name: Recreate and compare crate package
@@ -96,7 +99,7 @@ jobs:
           if [ "$actual_sha256" != "$EXPECTED_SHA256" ]; then
             echo "::warning::Cargo produced different crate archive bytes; comparing unpacked package files."
             mkdir "$RUNNER_TEMP/original-crate" "$RUNNER_TEMP/recreated-crate"
-            tar -xzf artifact/centarisone-*.crate -C "$RUNNER_TEMP/original-crate"
+            tar -xzf "$RUNNER_TEMP"/artifact/centarisone-*.crate -C "$RUNNER_TEMP/original-crate"
             tar -xzf target/package/centarisone-*.crate -C "$RUNNER_TEMP/recreated-crate"
             if ! diff -r "$RUNNER_TEMP/original-crate" "$RUNNER_TEMP/recreated-crate"; then
               echo "::error::The recreated crate files differ from the prepared artifact."

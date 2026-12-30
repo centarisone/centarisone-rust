@@ -258,4 +258,4 @@ cargo audit --deny yanked
 
 1. Merge the release-please pull request after its checks pass.
 2. Approve the `release` environment when the tag workflow asks for approval.
-3. If the cause is temporary, run the failed jobs again. If the code or workflow is wrong, merge a fix and release the next version. A version already uploaded to the registry can never be uploaded again.
+3. If the cause is temporary, run the failed jobs again. If the code or workflow is wrong, merge a pull request with a title that starts with `fix:`, because other types open no release pull request. Then release the next version and delete the GitHub release of the failed one. A version already uploaded to the registry can never be uploaded again.
