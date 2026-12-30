@@ -64,7 +64,7 @@ match client.exchange_code(&attempt, code.unwrap_or_default(), state, iss) {
 # }
 ```
 
-After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before a sign-in, to show a message of your own, and before you end your own session, so that a person is not signed out on one side only. It does not say that CentarisOne ended the session.
+After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before a sign-in, to show a message of your own, and before you end your own session, so that a person is not signed out on one side only. It does not say that CentarisOne ended the session. If people share a computer, decide if a sign-out must also work while CentarisOne is down: it then ends your session, and the next sign-in can go through without a question. Each call can send a request and hold a worker for 3 seconds, so give an open route that calls it a rate limit.
 
 ### What the application does
 
