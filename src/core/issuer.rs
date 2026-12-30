@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::document::Document;
+use super::probe::Probe;
 use super::util::https_or_local;
 use super::{
     CachedJwks, CoreError, Discovery, HttpFetch, JwkSet, JwtOutcome, parse_discovery, verify_with,
@@ -18,6 +19,7 @@ pub(crate) struct Issuer<Http> {
     pub(crate) http: Arc<Http>,
     document: Arc<Document>,
     keys: CachedJwks<JwksFetch>,
+    probe: Probe,
 }
 
 impl<Http: HttpFetch + Send + Sync + 'static> Issuer<Http> {
@@ -40,7 +42,15 @@ impl<Http: HttpFetch + Send + Sync + 'static> Issuer<Http> {
             http,
             document,
             keys: CachedJwks::new(JWKS_CACHE_TTL_SECS, fetch),
+            probe: Probe::default(),
         })
+    }
+
+    /// Asks the issuer now, whatever is in the cache.
+    pub(crate) fn is_available(&self) -> bool {
+        let (http, base) = (self.http.clone(), self.base.clone());
+        self.probe
+            .is_good(move || read_document(&*http, &base).is_ok())
     }
 }
 
@@ -134,9 +144,8 @@ mod tests {
     use super::*;
     use crate::testing::vectors;
     use serde_json::Value;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     #[test]
@@ -185,6 +194,7 @@ mod tests {
             http: Arc::new(()),
             document,
             keys: CachedJwks::new(JWKS_CACHE_TTL_SECS, fetch),
+            probe: Probe::default(),
         };
         assert!(issuer.check(token).is_ok());
 

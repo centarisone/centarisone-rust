@@ -1,8 +1,10 @@
 use centarisone::core::{MAX_ANSWER_BYTES, UreqFetch};
 use centarisone::verify::{IdTokenReason, RejectReason};
-use centarisone::web::{LoginAttempt, LoginOptions, SignIn, WebClient, WebError};
+use centarisone::web::{
+    LoginAttempt, LoginOptions, ServiceClient, ServiceConfig, SignIn, WebClient, WebError,
+};
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::issuer::*;
 
@@ -84,6 +86,41 @@ fn a_service_account_gets_its_own_token() {
         client.client_credentials(),
         Err(WebError::AccessTokenRefused(RejectReason::WrongSubject))
     ));
+}
+
+#[test]
+fn a_service_needs_no_redirect_address() {
+    let issuer = FakeIssuer::start();
+    let service = issuer.service_client();
+    assert!(issuer.seen(DISCOVERY).is_empty());
+
+    let token = service.client_credentials().unwrap();
+    assert_eq!(token.access_claims.sub, CLIENT);
+    assert_eq!(token.access_claims.client_id, CLIENT);
+    assert_eq!(token.access_claims.aud, PROJECT);
+    let sent = &issuer.seen(TOKEN)[0];
+    assert!(sent.authorization.is_some());
+    assert_eq!(sent.form().len(), 1);
+    assert_eq!(sent.form()["grant_type"], "client_credentials");
+
+    issuer.change_access_claims(|c| c["sub"] = json!(PERSON));
+    assert!(matches!(
+        service.client_credentials(),
+        Err(WebError::AccessTokenRefused(RejectReason::WrongSubject))
+    ));
+}
+
+#[test]
+fn a_service_with_a_wrong_setting_is_refused() {
+    let good = ["https://auth.example.com", CLIENT, "secret", PROJECT];
+    for (at, wrong) in [(0, "http://auth.example.com"), (1, ""), (2, ""), (3, "123")] {
+        let mut settings = good;
+        settings[at] = wrong;
+        let [issuer, client_id, client_secret, project_number] = settings;
+        let config = ServiceConfig::new(issuer, client_id, client_secret, project_number);
+        let got = ServiceClient::new(config, UreqFetch::default());
+        assert!(matches!(got, Err(WebError::InvalidConfig(_))), "{wrong:?}");
+    }
 }
 
 #[test]
@@ -524,4 +561,40 @@ fn revoke_and_sign_out_need_their_endpoint() {
     assert!(missing(client.revoke("r").unwrap_err()));
     assert!(missing(client.sign_out_url(None, None, None).unwrap_err()));
     assert!(issuer.seen(REVOKE).is_empty());
+}
+
+#[test]
+fn is_available_asks_every_time_and_waits_three_seconds() {
+    let issuer = FakeIssuer::start();
+    let client = issuer.web_client();
+    assert!(client.is_available());
+    issuer.reply(DISCOVERY, Reply::Answer(503, String::new()));
+    assert!(!client.is_available());
+    issuer.reply(DISCOVERY, Reply::Answer(200, "<html>".into()));
+    assert!(!client.is_available());
+    assert_eq!(issuer.seen(DISCOVERY).len(), 3);
+
+    issuer.reply(DISCOVERY, Reply::Late(Duration::from_secs(8)));
+    let start = Instant::now();
+    assert!(!client.is_available());
+    assert!(start.elapsed() < Duration::from_millis(4500));
+
+    issuer.stop();
+    assert!(!client.is_available());
+}
+
+#[test]
+fn many_callers_share_one_request_while_centarisone_hangs() {
+    let issuer = FakeIssuer::start();
+    let client = issuer.web_client();
+    client.client_credentials().unwrap();
+    issuer.reply(DISCOVERY, Reply::Late(Duration::from_secs(8)));
+    std::thread::scope(|s| {
+        let callers: Vec<_> = (0..70).map(|_| s.spawn(|| client.is_available())).collect();
+        assert!(callers.into_iter().all(|c| !c.join().unwrap()));
+    });
+    assert_eq!(issuer.seen(DISCOVERY).len(), 2);
+    client
+        .client_credentials()
+        .expect("the other calls still have room");
 }

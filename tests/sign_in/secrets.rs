@@ -5,7 +5,7 @@ use std::fmt::{Debug, Display};
 use centarisone::core::{HttpFetch as _, HttpFetchBasic as _, UreqFetch};
 use centarisone::pkce::PkceClient;
 use centarisone::verify::{Resource, Verifier, check_permission};
-use centarisone::web::{LoginAttempt, LoginOptions, WebClient};
+use centarisone::web::{LoginAttempt, LoginOptions, ServiceConfig, WebClient};
 use serde_json::json;
 
 use crate::issuer::*;
@@ -50,6 +50,12 @@ fn no_error_and_no_debug_output_holds_a_secret() {
     };
     let healthy = FakeIssuer::start();
     out.debug(&healthy.config());
+    out.debug(&ServiceConfig::new(
+        "https://x",
+        CLIENT,
+        "SENTINEL",
+        PROJECT,
+    ));
 
     // An answer that repeats what was sent, in each place that an error could copy.
     let echo =
@@ -63,9 +69,11 @@ fn no_error_and_no_debug_output_holds_a_secret() {
     for reply in replies {
         let issuer = FakeIssuer::start();
         let web = issuer.web_client();
+        let service = issuer.service_client();
         let desktop = PkceClient::new(issuer.url(), CLIENT, UreqFetch::default()).unwrap();
         let verifier = Verifier::new(issuer.url(), PROJECT, UreqFetch::default()).unwrap();
         out.debug(&web);
+        out.debug(&service);
         out.debug(&desktop);
         out.debug(&verifier);
         if let Some(reply) = &reply {
@@ -92,6 +100,11 @@ fn no_error_and_no_debug_output_holds_a_secret() {
         out.result(&web.refresh(refresh_token.as_deref().unwrap_or("SENTINEL-refresh")));
         out.result(&web.refresh("SENTINEL-used"));
         out.result(&web.revoke("SENTINEL-refresh"));
+        let own = service.client_credentials();
+        out.result(&own);
+        if let Ok(own) = &own {
+            out.token(&own.access_token);
+        }
         out.result(&web.client_credentials());
         let mut bad_scopes = LoginOptions::default();
         bad_scopes.organization_number = Some("1".into());

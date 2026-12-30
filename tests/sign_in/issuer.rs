@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
 use centarisone::core::UreqFetch;
 use centarisone::pkce::code_challenge_s256;
-use centarisone::web::{WebClient, WebConfig};
+use centarisone::web::{ServiceClient, ServiceConfig, WebClient, WebConfig};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rsa::PrivateKey;
@@ -135,6 +135,11 @@ impl FakeIssuer {
 
     pub fn web_client(&self) -> WebClient<UreqFetch> {
         WebClient::new(self.config(), UreqFetch::default()).expect("a good configuration")
+    }
+
+    pub fn service_client(&self) -> ServiceClient<UreqFetch> {
+        let config = ServiceConfig::new(&self.0.url, CLIENT, SECRET, PROJECT);
+        ServiceClient::new(config, UreqFetch::default()).expect("a good configuration")
     }
 
     /// From now on, `path` answers this.

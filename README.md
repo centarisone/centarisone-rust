@@ -4,7 +4,7 @@ Sign-in, token checks and permission checks for CentarisOne in Rust. In developm
 
 | Module | For |
 | --- | --- |
-| `web` | Sign-in for a web application, whose server keeps a client secret |
+| `web` | A web application or a service, whose server keeps a client secret |
 | `pkce` | Sign-in for a program on the person's own machine, without a secret |
 | `verify` | An API that checks access tokens and asks for a permission |
 | `core` | What the three share: discovery, the key cache, signatures and the HTTP client |
@@ -64,7 +64,7 @@ match client.exchange_code(&attempt, code.unwrap_or_default(), state, iss) {
 # }
 ```
 
-After sign-in: `refresh`, `revoke`, `sign_out_url`, and `client_credentials` for the application's own service account.
+After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before a sign-in, to show a message of your own, and before you end your own session, so that a person is not signed out on one side only. It does not say that CentarisOne ended the session. If people share a computer, decide if a sign-out must also work while CentarisOne is down: it then ends your session, and the next sign-in can go through without a question. Each call can send a request and hold a worker for 3 seconds, so give an open route that calls it a rate limit.
 
 ### What the application does
 
@@ -95,8 +95,35 @@ let signed_in = tokio::task::spawn_blocking(move || {
 .await??;
 ```
 
-- `begin_login`, `exchange_code`, `refresh`, `revoke`, `sign_out_url`, `client_credentials`, `verify_access_token` and `check_permission` can send a request. `new` and `check_callback` never do.
+- `begin_login`, `exchange_code`, `refresh`, `revoke`, `sign_out_url`, `client_credentials`, `is_available`, `verify_access_token` and `check_permission` can send a request. `new` and `check_callback` never do.
 - axum drops a handler when the browser disconnects. A refresh that already went out still uses up the old token, so refresh **and store the result** in one `tokio::spawn` task, and let the handler wait for that task. Storing the new refresh token must not be cancelled.
+
+## Service
+
+A job or an API that signs nobody in uses the service account of its own application. It needs no redirect address.
+
+```rust,no_run
+use centarisone::core::UreqFetch;
+use centarisone::web::{ServiceClient, ServiceConfig};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let service = ServiceClient::new(
+    ServiceConfig::new(
+        "https://auth.example.com",
+        std::env::var("CENTARISONE_CLIENT_ID")?,
+        std::env::var("CENTARISONE_CLIENT_SECRET")?,
+        "1234567890123456", // the project number
+    ),
+    UreqFetch::default(),
+)?;
+let token = service.client_credentials()?;
+let authorization = format!("Bearer {}", token.access_token);
+# let _ = authorization;
+# Ok(())
+# }
+```
+
+The SDK keeps no token, and there is no refresh token: ask again before `access_claims.exp`, in seconds since 1970. A `WebClient` has `client_credentials` too.
 
 ## Desktop application
 
@@ -213,6 +240,8 @@ Change the dependency and the path: `centarisone_core` is `centarisone::core`, `
 
 ## Development
 
+[CONSTRAINTS.md](CONSTRAINTS.md) has the rules of the code. CI runs these checks:
+
 ```bash
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
@@ -224,3 +253,9 @@ cargo audit --deny yanked
 ```
 
 `make contract-refresh` copies the contract from a checkout of the `openapi` hub (`HUB=../openapi`, and `HUB_REF=<commit>` for one commit) and writes `contract/SHA256SUMS` and `contract/HUB_COMMIT`. It deletes nothing: when a file left the hub, the tests name it. `make fixtures` writes the vectors with signed tokens again.
+
+## Release
+
+1. Merge the release-please pull request after its checks pass.
+2. Approve the `release` environment when the tag workflow asks for approval.
+3. If the cause is temporary, run the failed jobs again. If the code or workflow is wrong, merge a pull request with a title that starts with `fix:`, because other types open no release pull request. Then release the next version and delete the GitHub release of the failed one. A version already uploaded to the registry can never be uploaded again.
