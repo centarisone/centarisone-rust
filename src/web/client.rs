@@ -1,19 +1,16 @@
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use url::Url;
-use url::form_urlencoded::byte_serialize;
 
 use super::config::{WebConfig, is_number};
+use super::endpoint::{ServiceToken, TokenEndpoint, after_sending, before_sending};
 use super::{LoginAttempt, WebError};
 use crate::core::{
-    CoreError, Discovery, HttpFetchBasic, HttpResponse, Issuer, TokenAnswer, UNEXPECTED_200,
-    issuer_base, now_secs, read_refusal, read_tokens, sent,
+    CoreError, Discovery, HttpFetchBasic, UNEXPECTED_200, issuer_base, now_secs, read_refusal, sent,
 };
 use crate::pkce::{EMPTY_CODE, Secrets, scope_text};
-use crate::verify::{AccessClaims, IdClaims, RejectReason, check_access_token, check_id_token};
+use crate::verify::{AccessClaims, IdClaims, check_id_token};
 
 /// What the application can ask for at the start of a sign-in. `default()` asks for nothing; set
 /// the fields on it.
@@ -53,15 +50,6 @@ pub struct RefreshedTokens {
     pub access_claims: AccessClaims,
 }
 
-/// A token for the application's own service account.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct ServiceToken {
-    pub access_token: String,
-    pub expires_in: Option<i64>,
-    pub access_claims: AccessClaims,
-}
-
 macro_rules! debug_without_tokens {
     ($($name:ident),+) => {$(
         impl std::fmt::Debug for $name {
@@ -74,13 +62,13 @@ macro_rules! debug_without_tokens {
         }
     )+};
 }
-debug_without_tokens!(SignIn, RefreshedTokens, ServiceToken);
+debug_without_tokens!(SignIn, RefreshedTokens);
+pub(super) use debug_without_tokens;
 
 /// Signs people in to one web application.
 pub struct WebClient<Http> {
     config: WebConfig,
-    authorization: String,
-    issuer: Issuer<Http>,
+    endpoint: TokenEndpoint<Http>,
 }
 
 impl<Http> std::fmt::Debug for WebClient<Http> {
@@ -97,16 +85,16 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
     pub fn new(config: WebConfig, http: Http) -> Result<Self, WebError> {
         config.check()?;
         Ok(Self {
-            authorization: basic_authorization(&config.client_id, &config.client_secret),
-            issuer: Issuer::new(&config.issuer, http).map_err(before_sending)?,
+            endpoint: TokenEndpoint::new(&config.service(), http)?,
             config,
         })
     }
 
     /// Asks CentarisOne now, for at most 3 seconds. Call it before a sign-in or a sign-out, so that
-    /// you can show a message of your own when it is down.
+    /// you can show a message of your own when it is down. `true` says that CentarisOne answers, not
+    /// that it ended a session.
     pub fn is_available(&self) -> bool {
-        self.issuer.is_available()
+        self.endpoint.issuer.is_available()
     }
 
     /// Makes an attempt. Store it for this browser, then redirect to its `authorize_url`.
@@ -128,7 +116,7 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
         iss: Option<&str>,
     ) -> Result<(), WebError> {
         let client_id = &self.config.client_id;
-        Ok(attempt.check_callback(self.issuer.base(), client_id, state, iss)?)
+        Ok(attempt.check_callback(self.endpoint.issuer.base(), client_id, state, iss)?)
     }
 
     /// Finishes a sign-in with what the callback carried. A callback without `iss` is refused.
@@ -145,7 +133,7 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
         self.check_callback(attempt, state, iss)?;
         refuse_empty(code, EMPTY_CODE)?;
 
-        let answer = self.request_tokens(&[
+        let answer = self.endpoint.ask(&[
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", &attempt.redirect_uri),
@@ -153,7 +141,11 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
         ])?;
         let expires_in = answer.expires_in();
         let id_token = answer.id_token.ok_or(UNEXPECTED_200)?;
-        let (outcome, issuer) = self.issuer.check_new(&id_token).map_err(after_sending)?;
+        let (outcome, issuer) = self
+            .endpoint
+            .issuer
+            .check_new(&id_token)
+            .map_err(after_sending)?;
         let id_claims = check_id_token(
             outcome,
             &issuer,
@@ -162,7 +154,9 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
             now_secs(),
         )
         .map_err(WebError::IdTokenRefused)?;
-        let access_claims = self.check_access(&answer.access_token, Some(&id_claims.sub))?;
+        let access_claims = self
+            .endpoint
+            .check_access(&answer.access_token, Some(&id_claims.sub))?;
         Ok(SignIn {
             access_token: answer.access_token,
             id_token,
@@ -179,7 +173,7 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
     /// [`WebError::Unavailable`] with `request_sent: false`.
     pub fn refresh(&self, refresh_token: &str) -> Result<RefreshedTokens, WebError> {
         refuse_empty(refresh_token, "refresh_token is empty")?;
-        let answer = self.request_tokens(&[
+        let answer = self.endpoint.ask(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
         ])?;
@@ -188,7 +182,7 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
             .refresh_token
             .filter(|t| !t.is_empty() && t != refresh_token)
             .ok_or(UNEXPECTED_200)?;
-        let access_claims = self.check_access(&answer.access_token, None)?;
+        let access_claims = self.endpoint.check_access(&answer.access_token, None)?;
         Ok(RefreshedTokens {
             access_token: answer.access_token,
             refresh_token: new_refresh_token,
@@ -209,7 +203,7 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
             ("token", refresh_token),
             ("token_type_hint", "refresh_token"),
         ];
-        let resp = sent(self.post(url, &form))?;
+        let resp = sent(self.endpoint.post(url, &form))?;
         if resp.status == 200 {
             Ok(())
         } else {
@@ -235,53 +229,12 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
 
     /// A token for the application's own service account.
     pub fn client_credentials(&self) -> Result<ServiceToken, WebError> {
-        let answer = self.request_tokens(&[("grant_type", "client_credentials")])?;
-        let access_claims =
-            self.check_access(&answer.access_token, Some(&self.config.client_id))?;
-        Ok(ServiceToken {
-            expires_in: answer.expires_in(),
-            access_token: answer.access_token,
-            access_claims,
-        })
-    }
-
-    fn request_tokens(&self, form: &[(&str, &str)]) -> Result<TokenAnswer, WebError> {
-        let discovery = self.issuer.prepare().map_err(before_sending)?;
-        let url = &discovery.token_endpoint;
-        Ok(read_tokens(url, &sent(self.post(url, form))?)?)
+        self.endpoint.client_credentials()
     }
 
     fn discovery(&self) -> Result<Arc<Discovery>, WebError> {
-        self.issuer.discovery().map_err(before_sending)
+        self.endpoint.discovery()
     }
-
-    fn post(&self, url: &str, form: &[(&str, &str)]) -> Result<HttpResponse, CoreError> {
-        let http = &self.issuer.http;
-        http.post_form_basic(url, &self.authorization, form)
-    }
-
-    fn check_access(&self, token: &str, sub: Option<&str>) -> Result<AccessClaims, WebError> {
-        let (outcome, issuer) = self.issuer.check_new(token).map_err(after_sending)?;
-        let claims = check_access_token(outcome, &issuer, &self.config.project_number, now_secs())
-            .and_then(|claims| {
-                if claims.client_id != self.config.client_id {
-                    Err(RejectReason::WrongClient)
-                } else if sub.is_some_and(|sub| sub != claims.sub) {
-                    Err(RejectReason::WrongSubject)
-                } else {
-                    Ok(claims)
-                }
-            });
-        claims.map_err(WebError::AccessTokenRefused)
-    }
-}
-
-fn before_sending(e: CoreError) -> WebError {
-    WebError::from_core(e, false)
-}
-
-fn after_sending(e: CoreError) -> WebError {
-    WebError::from_core(e, true)
 }
 
 fn refuse_empty(value: &str, why: &'static str) -> Result<(), WebError> {
@@ -343,13 +296,6 @@ fn sign_out_address(
         .append_pair("client_id", client_id)
         .extend_pairs(optional.iter().filter_map(|(k, v)| Some((k, (*v)?))));
     Ok(url.into())
-}
-
-/// `client_secret_basic` (RFC 6749 §2.3.1): each part is form-encoded before the two are joined.
-fn basic_authorization(client_id: &str, client_secret: &str) -> String {
-    let encode = |s: &str| byte_serialize(s.as_bytes()).collect::<String>();
-    let pair = format!("{}:{}", encode(client_id), encode(client_secret));
-    format!("Basic {}", B64.encode(pair))
 }
 
 #[cfg(test)]
@@ -473,25 +419,6 @@ mod tests {
             .unwrap();
             assert!(address.starts_with(&format!("{}?", input.end_session_endpoint)));
             assert_eq!(params(&address), case.params, "case {:?}", case.name);
-        }
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct BasicCase {
-        name: String,
-        client_id: String,
-        client_secret: String,
-        authorization: String,
-    }
-
-    #[test]
-    fn basic_authentication_matches_the_contract() {
-        let cases: Vec<BasicCase> = vectors("pkce/testcases/basic-auth.json");
-        assert!(!cases.is_empty());
-        for case in cases {
-            let got = basic_authorization(&case.client_id, &case.client_secret);
-            assert_eq!(got, case.authorization, "case {:?}", case.name);
         }
     }
 }

@@ -4,7 +4,7 @@ Sign-in, token checks and permission checks for CentarisOne in Rust. In developm
 
 | Module | For |
 | --- | --- |
-| `web` | Sign-in for a web application, whose server keeps a client secret |
+| `web` | A web application or a service, whose server keeps a client secret |
 | `pkce` | Sign-in for a program on the person's own machine, without a secret |
 | `verify` | An API that checks access tokens and asks for a permission |
 | `core` | What the three share: discovery, the key cache, signatures and the HTTP client |
@@ -64,7 +64,7 @@ match client.exchange_code(&attempt, code.unwrap_or_default(), state, iss) {
 # }
 ```
 
-After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before you end your own session, so that a person is not signed out on one side only.
+After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before you end your own session, so that a person is not signed out on one side only. It does not say that CentarisOne ended the session.
 
 ### What the application does
 
@@ -97,6 +97,33 @@ let signed_in = tokio::task::spawn_blocking(move || {
 
 - `begin_login`, `exchange_code`, `refresh`, `revoke`, `sign_out_url`, `client_credentials`, `is_available`, `verify_access_token` and `check_permission` can send a request. `new` and `check_callback` never do.
 - axum drops a handler when the browser disconnects. A refresh that already went out still uses up the old token, so refresh **and store the result** in one `tokio::spawn` task, and let the handler wait for that task. Storing the new refresh token must not be cancelled.
+
+## Service
+
+A job or an API that signs nobody in uses the service account of its own application. It needs no redirect address.
+
+```rust,no_run
+use centarisone::core::UreqFetch;
+use centarisone::web::{ServiceClient, ServiceConfig};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let service = ServiceClient::new(
+    ServiceConfig::new(
+        "https://auth.example.com",
+        std::env::var("CENTARISONE_CLIENT_ID")?,
+        std::env::var("CENTARISONE_CLIENT_SECRET")?,
+        "1234567890123456", // the project number
+    ),
+    UreqFetch::default(),
+)?;
+let token = service.client_credentials()?;
+let authorization = format!("Bearer {}", token.access_token);
+# let _ = authorization;
+# Ok(())
+# }
+```
+
+The SDK keeps no token, and there is no refresh token: ask again before `expires_in` seconds are over. A `WebClient` has `client_credentials` too.
 
 ## Desktop application
 

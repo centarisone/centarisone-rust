@@ -44,6 +44,64 @@ impl WebConfig {
         }
     }
 
+    pub(super) fn service(&self) -> ServiceConfig {
+        ServiceConfig::new(
+            &self.issuer,
+            &self.client_id,
+            &self.client_secret,
+            &self.project_number,
+        )
+    }
+
+    pub(super) fn check(&self) -> Result<(), WebError> {
+        self.service().check()?;
+        if !allows_web_redirect(&self.redirect_uri) {
+            return Err(WebError::InvalidConfig(
+                "redirect_uri is not an https address without fragment and user name",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What [`super::ServiceClient::new`] needs. Read the secret from the environment or a secret store.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ServiceConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// 16 digits: the `aud` of our access tokens.
+    pub project_number: String,
+}
+
+impl std::fmt::Debug for ServiceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("project_number", &self.project_number)
+            .finish()
+    }
+}
+
+impl ServiceConfig {
+    /// The fields in their order. [`ServiceClient::new`](super::ServiceClient::new) checks them.
+    pub fn new(
+        issuer: impl Into<String>,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        project_number: impl Into<String>,
+    ) -> Self {
+        Self {
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            project_number: project_number.into(),
+        }
+    }
+
     pub(super) fn check(&self) -> Result<(), WebError> {
         let refuse = |why| Err(WebError::InvalidConfig(why));
         if self.client_id.is_empty() {
@@ -56,9 +114,6 @@ impl WebConfig {
             return refuse("project_number is not 16 digits");
         }
         issuer_base(&self.issuer).map_err(|e| WebError::from_core(e, false))?;
-        if !allows_web_redirect(&self.redirect_uri) {
-            return refuse("redirect_uri is not an https address without fragment and user name");
-        }
         Ok(())
     }
 }

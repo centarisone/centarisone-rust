@@ -1,6 +1,8 @@
 use centarisone::core::{MAX_ANSWER_BYTES, UreqFetch};
 use centarisone::verify::{IdTokenReason, RejectReason};
-use centarisone::web::{LoginAttempt, LoginOptions, SignIn, WebClient, WebError};
+use centarisone::web::{
+    LoginAttempt, LoginOptions, ServiceClient, ServiceConfig, SignIn, WebClient, WebError,
+};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -84,6 +86,41 @@ fn a_service_account_gets_its_own_token() {
         client.client_credentials(),
         Err(WebError::AccessTokenRefused(RejectReason::WrongSubject))
     ));
+}
+
+#[test]
+fn a_service_needs_no_redirect_address() {
+    let issuer = FakeIssuer::start();
+    let service = issuer.service_client();
+    assert!(issuer.seen(DISCOVERY).is_empty());
+
+    let token = service.client_credentials().unwrap();
+    assert_eq!(token.access_claims.sub, CLIENT);
+    assert_eq!(token.access_claims.client_id, CLIENT);
+    assert_eq!(token.access_claims.aud, PROJECT);
+    let sent = &issuer.seen(TOKEN)[0];
+    assert!(sent.authorization.is_some());
+    assert_eq!(sent.form().len(), 1);
+    assert_eq!(sent.form()["grant_type"], "client_credentials");
+
+    issuer.change_access_claims(|c| c["sub"] = json!(PERSON));
+    assert!(matches!(
+        service.client_credentials(),
+        Err(WebError::AccessTokenRefused(RejectReason::WrongSubject))
+    ));
+}
+
+#[test]
+fn a_service_with_a_wrong_setting_is_refused() {
+    let good = ["https://auth.example.com", CLIENT, "secret", PROJECT];
+    for (at, wrong) in [(0, "http://auth.example.com"), (1, ""), (2, ""), (3, "123")] {
+        let mut settings = good;
+        settings[at] = wrong;
+        let [issuer, client_id, client_secret, project_number] = settings;
+        let config = ServiceConfig::new(issuer, client_id, client_secret, project_number);
+        let got = ServiceClient::new(config, UreqFetch::default());
+        assert!(matches!(got, Err(WebError::InvalidConfig(_))), "{wrong:?}");
+    }
 }
 
 #[test]
