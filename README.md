@@ -253,3 +253,9 @@ cargo audit --deny yanked
 ```
 
 `make contract-refresh` copies the contract from a checkout of the `openapi` hub (`HUB=../openapi`, and `HUB_REF=<commit>` for one commit) and writes `contract/SHA256SUMS` and `contract/HUB_COMMIT`. It deletes nothing: when a file left the hub, the tests name it. `make fixtures` writes the vectors with signed tokens again.
+
+## Release
+
+1. Merge the release-please pull request after its checks pass.
+2. Approve the `release` environment when the tag workflow asks for approval.
+3. If the cause is temporary, run the failed jobs again. If the code or workflow is wrong, merge a fix and release the next version. A version already uploaded to the registry can never be uploaded again.
