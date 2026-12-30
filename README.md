@@ -64,7 +64,7 @@ match client.exchange_code(&attempt, code.unwrap_or_default(), state, iss) {
 # }
 ```
 
-After sign-in: `refresh`, `revoke`, `sign_out_url`, and `client_credentials` for the application's own service account.
+After sign-in: `refresh`, `revoke`, `sign_out_url`, `client_credentials` for the application's own service account, and `is_available`, which asks CentarisOne for at most 3 seconds. Call it before you end your own session, so that a person is not signed out on one side only.
 
 ### What the application does
 
@@ -95,7 +95,7 @@ let signed_in = tokio::task::spawn_blocking(move || {
 .await??;
 ```
 
-- `begin_login`, `exchange_code`, `refresh`, `revoke`, `sign_out_url`, `client_credentials`, `verify_access_token` and `check_permission` can send a request. `new` and `check_callback` never do.
+- `begin_login`, `exchange_code`, `refresh`, `revoke`, `sign_out_url`, `client_credentials`, `is_available`, `verify_access_token` and `check_permission` can send a request. `new` and `check_callback` never do.
 - axum drops a handler when the browser disconnects. A refresh that already went out still uses up the old token, so refresh **and store the result** in one `tokio::spawn` task, and let the handler wait for that task. Storing the new refresh token must not be cancelled.
 
 ## Desktop application

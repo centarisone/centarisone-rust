@@ -2,7 +2,7 @@ use centarisone::core::{MAX_ANSWER_BYTES, UreqFetch};
 use centarisone::verify::{IdTokenReason, RejectReason};
 use centarisone::web::{LoginAttempt, LoginOptions, SignIn, WebClient, WebError};
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::issuer::*;
 
@@ -524,4 +524,24 @@ fn revoke_and_sign_out_need_their_endpoint() {
     assert!(missing(client.revoke("r").unwrap_err()));
     assert!(missing(client.sign_out_url(None, None, None).unwrap_err()));
     assert!(issuer.seen(REVOKE).is_empty());
+}
+
+#[test]
+fn is_available_asks_every_time_and_waits_three_seconds() {
+    let issuer = FakeIssuer::start();
+    let client = issuer.web_client();
+    assert!(client.is_available());
+    issuer.reply(DISCOVERY, Reply::Answer(503, String::new()));
+    assert!(!client.is_available());
+    issuer.reply(DISCOVERY, Reply::Answer(200, "<html>".into()));
+    assert!(!client.is_available());
+    assert_eq!(issuer.seen(DISCOVERY).len(), 3);
+
+    issuer.reply(DISCOVERY, Reply::Late(Duration::from_secs(8)));
+    let start = Instant::now();
+    assert!(!client.is_available());
+    assert!(start.elapsed() < Duration::from_secs(6));
+
+    issuer.stop();
+    assert!(!client.is_available());
 }

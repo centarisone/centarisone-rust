@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use super::document::Document;
 use super::util::https_or_local;
@@ -8,6 +10,9 @@ use super::{
 
 /// How long the keys are used before they are read again: 5 minutes, as centarisone documents.
 const JWKS_CACHE_TTL_SECS: u64 = 300;
+
+/// A person waits for this answer.
+const AVAILABLE_LIMIT: Duration = Duration::from_secs(3);
 
 type JwksFetch = Box<dyn Fn() -> Result<JwkSet, CoreError> + Send + Sync>;
 
@@ -41,6 +46,17 @@ impl<Http: HttpFetch + Send + Sync + 'static> Issuer<Http> {
             document,
             keys: CachedJwks::new(JWKS_CACHE_TTL_SECS, fetch),
         })
+    }
+
+    /// Asks the issuer now, whatever is in the cache.
+    pub(crate) fn is_available(&self) -> bool {
+        let (http, base) = (self.http.clone(), self.base.clone());
+        let (done, answer) = mpsc::channel();
+        // `HttpFetch` has no limit for one request, so it runs on a thread of its own.
+        let started = thread::Builder::new()
+            .name("centarisone-available".into())
+            .spawn(move || done.send(read_document(&*http, &base).is_ok()));
+        started.is_ok() && answer.recv_timeout(AVAILABLE_LIMIT).unwrap_or(false)
     }
 }
 
@@ -136,8 +152,6 @@ mod tests {
     use serde_json::Value;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn a_token_check_with_fresh_keys_does_not_wait_for_discovery() {

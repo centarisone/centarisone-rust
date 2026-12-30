@@ -103,6 +103,12 @@ impl<Http: HttpFetchBasic + Send + Sync + 'static> WebClient<Http> {
         })
     }
 
+    /// Asks CentarisOne now, for at most 3 seconds. Call it before a sign-in or a sign-out, so that
+    /// you can show a message of your own when it is down.
+    pub fn is_available(&self) -> bool {
+        self.issuer.is_available()
+    }
+
     /// Makes an attempt. Store it for this browser, then redirect to its `authorize_url`.
     pub fn begin_login(&self, options: &LoginOptions) -> Result<LoginAttempt, WebError> {
         make_attempt(
