@@ -5,7 +5,9 @@ description = "CentarisOne SDK: sign-in for web and desktop applications, token 
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
+homepage = "https://github.com/centarisone/centarisone-rust"
 repository = "https://github.com/centarisone/centarisone-rust"
+keywords = ["centarisone", "oidc", "oauth2", "pkce", "jwt"]
 readme = "README.md"
 include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 

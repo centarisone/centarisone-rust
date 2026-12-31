@@ -2,8 +2,6 @@
 
 Official Rust SDK for CentarisOne. It signs people in, gets tokens for a service account, checks access tokens and asks for permission decisions. It has no client for the management API.
 
-Status: in development. No version is released yet.
-
 Docs: [Constraints](CONSTRAINTS.md) · [Contract](contract/auth/README.md)
 
 | Module | For |
@@ -20,18 +18,18 @@ Docs: [Constraints](CONSTRAINTS.md) · [Contract](contract/auth/README.md)
 
 ## Install
 
-Before the first release, add a Git commit to `Cargo.toml`:
-
-```toml
-[dependencies]
-centarisone = { git = "https://github.com/centarisone/centarisone-rust", rev = "<commit>" }
-```
-
-After the first release, add the crate from crates.io:
+Add the crate from crates.io to `Cargo.toml`:
 
 ```toml
 [dependencies]
 centarisone = "0.1"
+```
+
+To install an unreleased commit from GitHub:
+
+```toml
+[dependencies]
+centarisone = { git = "https://github.com/centarisone/centarisone-rust", rev = "<commit>" }
 ```
 
 ## Web application
@@ -39,81 +37,292 @@ centarisone = "0.1"
 For an application with a server that keeps a client secret. Every `rust,no_run` example in this README compiles under `cargo test --doc`.
 
 ```rust,no_run
-use centarisone::core::UreqFetch;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use centarisone::core::{HttpFetchBasic, UreqFetch};
 use centarisone::web::{LoginAttempt, LoginOptions, WebClient, WebConfig, WebError};
 
-# fn put(_key: &str, _attempt: String) {}
-# fn peek(_key: &str) -> Option<String> { None }
-# fn take(_key: &str) -> Option<String> { None }
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let (state, iss, code, error) = ("", None, None::<&str>, None::<&str>);
-# let (new_random_key, key_from_cookie) = ("", "");
-// Once, at start-up. No request goes out, so it works while CentarisOne is down.
-let client = WebClient::new(
-    WebConfig::new(
-        std::env::var("CENTARISONE_ISSUER")?,
-        std::env::var("CENTARISONE_CLIENT_ID")?,
-        std::env::var("CENTARISONE_CLIENT_SECRET")?,
-        "https://app.example.com/callback",
-        std::env::var("CENTARISONE_PROJECT_NUMBER")?,
-    ),
-    UreqFetch::default(),
-)?;
+const ATTEMPT_TTL: Duration = Duration::from_secs(600);
+const MAX_ATTEMPTS: usize = 1000;
+const RENEW_BEFORE_SECS: i64 = 30;
 
-// Check reachability before starting a sign-in (at most 3 seconds).
-if !client.is_available() {
-    println!("CentarisOne is unavailable.");
-    return Ok(());
+#[derive(Clone)]
+pub struct Session {
+    pub sub: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub id_token: String,
+    pub expires_at: i64,
 }
 
-// Start: tie the attempt to this browser, then redirect to `attempt.authorize_url`.
-let attempt = client.begin_login(&LoginOptions::default())?;
-put(new_random_key, serde_json::to_string(&attempt)?);
-let cookie = format!(
-    "sign_in={new_random_key}; Path=/callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
-);
+struct SessionEntry {
+    refresh_lock: Mutex<()>,
+    session: Mutex<Session>,
+}
 
-// Callback, in another request: the key comes from the cookie, the rest from the address.
-let Some(stored) = peek(key_from_cookie) else { return Ok(()) };
-let attempt: LoginAttempt = serde_json::from_str(&stored)?;
-client.check_callback(&attempt, state, iss)?;
-// Take the attempt out of the store in one step: a callback that arrives twice finds none.
-if take(key_from_cookie).is_none() {
-    return Ok(());
+// Replace these maps with a shared store such as a database or Redis.
+#[derive(Default)]
+pub struct Store {
+    attempts: Mutex<HashMap<String, (String, Instant)>>,
+    sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
 }
-if let Some(error) = error {
-    println!("the sign-in was refused: {error}");
-    return Ok(());
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
-let signed_in = match client.exchange_code(&attempt, code.unwrap_or_default(), state, iss) {
-    Ok(signed_in) => signed_in,
-    Err(WebError::Unavailable { request_sent: false, .. }) => {
-        println!("503: try again");
-        return Ok(());
+
+impl Store {
+    fn put_attempt(&self, key: String, raw: String, expires_at: Instant) -> bool {
+        let now = Instant::now();
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        attempts.retain(|_, (_, exp)| *exp > now);
+        if !attempts.contains_key(&key) && attempts.len() >= MAX_ATTEMPTS {
+            return false;
+        }
+        attempts.insert(key, (raw, expires_at));
+        true
     }
-    Err(e) => {
-        println!("start the sign-in again: {e}");
-        return Ok(());
-    }
-};
-println!("new session ID for {}", signed_in.id_claims.sub);
 
-// Later: renew, revoke and sign out.
-if let Some(refresh_token) = signed_in.refresh_token.as_deref() {
-    let renewed = client.refresh(refresh_token)?;
-    assert_eq!(renewed.access_claims.sub, signed_in.id_claims.sub);
-    // Store `renewed.refresh_token` before anything else.
-    client.revoke(&renewed.refresh_token)?;
+    fn peek_attempt(&self, key: &str) -> Option<String> {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        match attempts.get(key) {
+            Some((raw, exp)) if *exp > Instant::now() => Some(raw.clone()),
+            _ => {
+                attempts.remove(key);
+                None
+            }
+        }
+    }
+
+    fn take_attempt(&self, key: &str) -> Option<(String, Instant)> {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        match attempts.remove(key) {
+            Some((raw, exp)) if exp > Instant::now() => Some((raw, exp)),
+            _ => None,
+        }
+    }
+
+    pub fn put_session(&self, id: String, session: Session) {
+        let entry = Arc::new(SessionEntry {
+            refresh_lock: Mutex::new(()),
+            session: Mutex::new(session),
+        });
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, entry);
+    }
+
+    fn remove_if_same(&self, id: &str, entry: &Arc<SessionEntry>) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.get(id).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+            sessions.remove(id);
+        }
+    }
 }
-let sign_out = client.sign_out_url(
-    Some(&signed_in.id_token),
-    Some("https://app.example.com/bye"),
-    None,
-)?;
-# let _ = (cookie, sign_out);
-# Ok(())
-# }
+
+pub fn build_client() -> Result<WebClient<UreqFetch>, Box<dyn std::error::Error>> {
+    let client = WebClient::new(
+        WebConfig::new(
+            std::env::var("CENTARISONE_ISSUER")?,
+            std::env::var("CENTARISONE_CLIENT_ID")?,
+            std::env::var("CENTARISONE_CLIENT_SECRET")?,
+            "https://app.example.com/callback",
+            std::env::var("CENTARISONE_PROJECT_NUMBER")?,
+        ),
+        UreqFetch::default(),
+    )?;
+    Ok(client)
+}
+
+pub fn start_login<H: HttpFetchBasic + Send + Sync + 'static>(
+    client: &WebClient<H>,
+    store: &Store,
+    new_random_key: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    if !client.is_available() {
+        return Err("CentarisOne is unavailable.".into());
+    }
+    let attempt = client.begin_login(&LoginOptions::default())?;
+    let raw = serde_json::to_string(&attempt)?;
+    if !store.put_attempt(new_random_key.to_string(), raw, Instant::now() + ATTEMPT_TTL) {
+        return Err("Too many pending sign-ins.".into());
+    }
+    let cookie = format!(
+        "sign_in={new_random_key}; Path=/callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
+    );
+    Ok((attempt.authorize_url, cookie))
+}
+
+pub fn end_session<H: HttpFetchBasic + Send + Sync + 'static>(
+    client: &WebClient<H>,
+    store: &Store,
+    session_id: &str,
+) {
+    let removed = store
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id);
+    if let Some(entry) = removed {
+        let rt = entry
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_token
+            .clone();
+        if !rt.is_empty() && let Err(err) = client.revoke(&rt) {
+            eprintln!("refresh token not revoked: {err}");
+        }
+    }
+}
+
+pub struct Callback<'a> {
+    pub key_from_cookie: &'a str,
+    pub code: Option<&'a str>,
+    pub state: &'a str,
+    pub iss: Option<&'a str>,
+    pub error: Option<&'a str>,
+}
+
+pub fn handle_callback<H: HttpFetchBasic + Send + Sync + 'static>(
+    client: &WebClient<H>,
+    store: &Store,
+    cb: &Callback<'_>,
+    previous_session_id: Option<&str>,
+    new_session_id: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let Some(stored) = store.peek_attempt(cb.key_from_cookie) else {
+        return Err("Missing or expired sign-in attempt.".into());
+    };
+    let attempt: LoginAttempt = serde_json::from_str(&stored)?;
+    client.check_callback(&attempt, cb.state, cb.iss)?;
+    let Some((taken_raw, expires_at)) = store.take_attempt(cb.key_from_cookie) else {
+        return Err("Attempt already used.".into());
+    };
+    if let Some(err) = cb.error {
+        return Err(format!("Sign-in was refused: {err}").into());
+    }
+    if let Some(prev) = previous_session_id {
+        end_session(client, store, prev);
+    }
+    let signed_in = match client.exchange_code(&attempt, cb.code.unwrap_or_default(), cb.state, cb.iss) {
+        Ok(signed_in) => signed_in,
+        Err(err @ WebError::Unavailable { request_sent: false, .. }) => {
+            if expires_at > Instant::now() {
+                store.put_attempt(cb.key_from_cookie.to_string(), taken_raw, expires_at);
+            }
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    store.put_session(
+        new_session_id.to_string(),
+        Session {
+            sub: signed_in.id_claims.sub,
+            access_token: signed_in.access_token,
+            refresh_token: signed_in.refresh_token.unwrap_or_default(),
+            id_token: signed_in.id_token,
+            expires_at: signed_in.access_claims.exp,
+        },
+    );
+    Ok(new_session_id.to_string())
+}
+
+pub fn live_session<H: HttpFetchBasic + Send + Sync + 'static>(
+    client: &WebClient<H>,
+    store: &Store,
+    session_id: &str,
+) -> Result<Option<Session>, WebError> {
+    let Some(entry) = store
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let cur = entry.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if cur.expires_at > now_secs() + RENEW_BEFORE_SECS {
+        return Ok(Some(cur));
+    }
+
+    let _guard = entry.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let still_present = store
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .is_some_and(|e| Arc::ptr_eq(e, &entry));
+    if !still_present {
+        return Ok(None);
+    }
+    let cur = entry.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if cur.expires_at > now_secs() + RENEW_BEFORE_SECS {
+        return Ok(Some(cur));
+    }
+
+    match client.refresh(&cur.refresh_token) {
+        Ok(renewed) => {
+            if renewed.access_claims.sub != cur.sub {
+                store.remove_if_same(session_id, &entry);
+                return Ok(None);
+            }
+            let updated = Session {
+                sub: cur.sub,
+                access_token: renewed.access_token,
+                refresh_token: renewed.refresh_token,
+                id_token: cur.id_token,
+                expires_at: renewed.access_claims.exp,
+            };
+            let sessions = store.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if !sessions.get(session_id).is_some_and(|e| Arc::ptr_eq(e, &entry)) {
+                return Ok(None);
+            }
+            *entry.session.lock().unwrap_or_else(|e| e.into_inner()) = updated.clone();
+            Ok(Some(updated))
+        }
+        Err(err @ WebError::InvalidClient)
+        | Err(err @ WebError::Unavailable { request_sent: false, .. }) => Err(err),
+        Err(_) => {
+            store.remove_if_same(session_id, &entry);
+            Ok(None)
+        }
+    }
+}
+
+pub fn sign_out<H: HttpFetchBasic + Send + Sync + 'static>(
+    client: &WebClient<H>,
+    store: &Store,
+    session_id: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if !client.is_available() {
+        return Err("CentarisOne is unavailable. You are still signed in.".into());
+    }
+    let id_token = store
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .map(|e| e.session.lock().unwrap_or_else(|e| e.into_inner()).id_token.clone());
+    let url = client.sign_out_url(
+        id_token.as_deref(),
+        Some("https://app.example.com/bye"),
+        None,
+    )?;
+    end_session(client, store, session_id);
+    Ok(url)
+}
 ```
+
+The per-session mutex works inside one process. With more than one server, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists.
+
+If CentarisOne is down, do not clear the local session alone. On a shared computer, the session at CentarisOne stays open, so the next sign-in passes without a password.
 
 ### What the application does
 
@@ -155,21 +364,19 @@ A job or an API that signs nobody in uses the service account of its own applica
 use centarisone::core::UreqFetch;
 use centarisone::web::{ServiceClient, ServiceConfig};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let service = ServiceClient::new(
-    ServiceConfig::new(
-        std::env::var("CENTARISONE_ISSUER")?,
-        std::env::var("CENTARISONE_CLIENT_ID")?,
-        std::env::var("CENTARISONE_CLIENT_SECRET")?,
-        std::env::var("CENTARISONE_PROJECT_NUMBER")?,
-    ),
-    UreqFetch::default(),
-)?;
-let token = service.client_credentials()?;
-let authorization = format!("Bearer {}", token.access_token);
-# let _ = authorization;
-# Ok(())
-# }
+pub fn authorization_header() -> Result<String, Box<dyn std::error::Error>> {
+    let service = ServiceClient::new(
+        ServiceConfig::new(
+            std::env::var("CENTARISONE_ISSUER")?,
+            std::env::var("CENTARISONE_CLIENT_ID")?,
+            std::env::var("CENTARISONE_CLIENT_SECRET")?,
+            std::env::var("CENTARISONE_PROJECT_NUMBER")?,
+        ),
+        UreqFetch::default(),
+    )?;
+    let token = service.client_credentials()?;
+    Ok(format!("Bearer {}", token.access_token))
+}
 ```
 
 The SDK keeps no token and there is no refresh token. Ask again before `access_claims.exp`. `WebClient` has `client_credentials` too.
@@ -182,40 +389,30 @@ Check access tokens locally with `Verifier`, and call `check_permission` when yo
 use centarisone::core::UreqFetch;
 use centarisone::verify::{CheckError, Resource, Verifier, VerifyError, check_permission};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let bearer_token = "";
-let issuer = std::env::var("CENTARISONE_ISSUER")?;
-let project = std::env::var("CENTARISONE_PROJECT_NUMBER")?;
-// Once, at start-up. No request goes out.
-let verifier = Verifier::new(&issuer, &project, UreqFetch::default())?;
-// Permission checks get an HTTP client of their own.
-let permission_http = UreqFetch::default();
+pub fn update_stock(bearer_token: &str) -> Result<u16, Box<dyn std::error::Error>> {
+    let issuer = std::env::var("CENTARISONE_ISSUER")?;
+    let project = std::env::var("CENTARISONE_PROJECT_NUMBER")?;
+    let verifier = Verifier::new(&issuer, &project, UreqFetch::default())?;
+    let permission_http = UreqFetch::default();
 
-// For each request, check the token first:
-let claims = match verifier.verify_access_token(bearer_token) {
-    Ok(claims) => claims,
-    Err(VerifyError::Rejected(reason)) => {
-        println!("401: {reason}");
-        return Ok(());
-    }
-    Err(e) => {
-        println!("503, CentarisOne cannot be reached: {e}");
-        return Ok(());
-    }
-};
+    let claims = match verifier.verify_access_token(bearer_token) {
+        Ok(claims) => claims,
+        Err(VerifyError::Rejected(_)) => return Ok(401),
+        Err(_) => return Ok(503),
+    };
 
-// Then, for a decision that needs conditions or a policy:
-let outlet = Resource::new("outlet", "o1");
-match check_permission(&permission_http, &issuer, bearer_token, "stock.update", Some(&outlet), None) {
-    Ok(decision) if decision.allowed => println!("{} may update", claims.sub),
-    Ok(_) | Err(CheckError::Forbidden) => println!("403"),
-    Err(CheckError::Unauthorized) => println!("401"),
-    Err(CheckError::Unexpected { status: 429 | 500.., .. }) => println!("503"),
-    Err(CheckError::Core(e)) => println!("503, no answer: {e}"),
-    Err(e) => println!("500: {e}"),
+    let outlet = Resource::new("outlet", "o1");
+    match check_permission(&permission_http, &issuer, bearer_token, "stock.update", Some(&outlet), None) {
+        Ok(decision) if decision.allowed => {
+            println!("{} may update", claims.sub);
+            Ok(200)
+        }
+        Ok(_) | Err(CheckError::Forbidden) => Ok(403),
+        Err(CheckError::Unauthorized) => Ok(401),
+        Err(CheckError::Unexpected { status: 429 | 500.., .. }) | Err(CheckError::Core(_)) => Ok(503),
+        Err(_) => Ok(500),
+    }
 }
-# Ok(())
-# }
 ```
 
 - **Answer 503, not 401, when the keys cannot be read.** The token may be good.
@@ -228,31 +425,28 @@ No client secret. The browser returns to `127.0.0.1` or `[::1]`, never to `local
 
 ```rust,no_run
 use std::time::Duration;
-use centarisone::core::UreqFetch;
-use centarisone::pkce::{LoopbackError, PkceClient, bind_loopback, wait_for_redirect};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let client = PkceClient::new(
-    &std::env::var("CENTARISONE_ISSUER")?,
-    &std::env::var("CENTARISONE_CLIENT_ID")?,
-    UreqFetch::default(),
-)?;
-let (listener, redirect_uri) = bind_loopback("/callback")?;
-let attempt = client.begin_login(&redirect_uri, None)?;
+use centarisone::core::HttpFetch;
+use centarisone::pkce::{LoopbackError, PkceClient, TokenSet, bind_loopback, wait_for_redirect};
+use centarisone::verify::IdClaims;
 
-// Open `attempt.authorize_url` in the browser, then:
-let back = match wait_for_redirect(&listener, &attempt, Duration::from_secs(120)) {
-    Err(LoopbackError::Refused { oauth_error }) => {
-        println!("the sign-in was refused: {oauth_error:?}");
-        return Ok(());
-    }
-    other => other?,
-};
-let (tokens, claims) =
-    client.exchange_code(&attempt, &back.code, &back.state, back.iss.as_deref())?;
-println!("signed in: {}, for {:?} s", claims.sub, tokens.expires_in);
-# Ok(())
-# }
+pub fn desktop_sign_in<H: HttpFetch + Send + Sync + 'static>(
+    client: &PkceClient<H>,
+    open_url: impl FnOnce(&str),
+    timeout: Duration,
+) -> Result<(TokenSet, IdClaims), Box<dyn std::error::Error>> {
+    let (listener, redirect_uri) = bind_loopback("/callback")?;
+    let attempt = client.begin_login(&redirect_uri, None)?;
+    open_url(&attempt.authorize_url);
+    let back = match wait_for_redirect(&listener, &attempt, timeout) {
+        Err(LoopbackError::Refused { oauth_error }) => {
+            return Err(format!("sign-in was refused: {oauth_error:?}").into());
+        }
+        other => other?,
+    };
+    let pair = client.exchange_code(&attempt, &back.code, &back.state, back.iss.as_deref())?;
+    Ok(pair)
+}
 ```
 
 `wait_for_redirect` answers 404 to stray requests and keeps waiting until the deadline. Implement `TokenStore` on the operating system credential store; `InMemoryTokenStore` does not persist across restarts.
