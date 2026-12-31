@@ -32,6 +32,8 @@ To install an unreleased commit from GitHub:
 centarisone = { git = "https://github.com/centarisone/centarisone-rust", rev = "<commit>" }
 ```
 
+The web application example also needs `serde_json = "1"` in `[dependencies]`.
+
 ## Web application
 
 For an application with a server that keeps a client secret. Every `rust,no_run` example in this README compiles under `cargo test --doc`.
@@ -320,7 +322,7 @@ pub fn sign_out<H: HttpFetchBasic + Send + Sync + 'static>(
 }
 ```
 
-The per-session mutex works inside one process. With more than one server, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists.
+The per-session mutex works inside one process. With more than one server, use a lock in your shared store instead. Read the session again inside the lock, and update it only if it still exists. If CentarisOne is down, waiting renewals try one after another, and your application sets its own time limit.
 
 If CentarisOne is down, do not clear the local session alone. On a shared computer, the session at CentarisOne stays open, so the next sign-in passes without a password.
 
@@ -333,6 +335,7 @@ The SDK stores nothing and sets no cookie.
 - **Give the browser a new session ID** after the sign-in, and store tokens encrypted on the server.
 - **Run one `refresh` at a time per sign-in**, store the new refresh token first, and compare `renewed.access_claims.sub` with the signed-in person.
 - **Rate-limit routes that call `is_available`.** Each call can send a request and hold a worker for up to 3 seconds.
+- **Limit the login route for each address**, because a full store refuses new sign-ins.
 
 ### When CentarisOne cannot be reached
 
