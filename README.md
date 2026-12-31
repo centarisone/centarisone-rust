@@ -18,12 +18,20 @@ Docs: [Constraints](CONSTRAINTS.md) · [Contract](contract/auth/README.md)
 
 ## Install
 
-Add the crate from crates.io to `Cargo.toml`:
+The crate is [`centarisone` on crates.io](https://crates.io/crates/centarisone). Add it with Cargo:
+
+```bash
+cargo add centarisone
+```
+
+Or write it in `Cargo.toml`:
 
 ```toml
 [dependencies]
 centarisone = "0.1"
 ```
+
+Before 1.0, a minor version can change the API. `"0.1"` stays on 0.1.x.
 
 To install an unreleased commit from GitHub:
 
