@@ -6,6 +6,8 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/centarisone/centarisone-rust"
+readme = "README.md"
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [features]
 default = ["ureq-fetch", "token-store"]
